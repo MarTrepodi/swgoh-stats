@@ -14,7 +14,7 @@ For further help using this tool see the [wiki](https://github.com/swgoh-utils/s
 - GAME_DATA_SOURCE - where game data specifically comes from. Same values as `DATA_SOURCE`, and defaults to it. Set this only if game data should come from somewhere other than localization. See [the gamedata repository](#the-gamedata-repository).
 - LOCALIZATION_SOURCE - where localization specifically comes from. Same values as `DATA_SOURCE`, and defaults to it. Game data and localization have independent versions and can be sourced independently, so a local swgoh-comlink can be paired with community-published localization or the reverse.
 - GAMEDATA_URL - the base url the `gamedata` source reads files from. Defaults to `https://raw.githubusercontent.com/swgoh-utils/gamedata/main`, which is the published repository. Point it at a mirror, a fork, or a pinned branch of the same layout if you cannot reach raw.githubusercontent.com or want to control when data moves.
-- LOCAL_DATA_PATH - the directory the `local` source reads its data from. Required when `local` is selected for either kind of data, and has no default. It is **read and never written to**, and it must not be `DATA_PATH` — the service refuses to start if the two are the same directory. See [local files](#local-files).
+- LOCAL_DATA_PATH - the directory the `local` source reads its data from. Required when `local` is selected for either kind of data, and has no default. It is **read and never written to**, and it must not be `DATA_PATH` — the service refuses to start if the two are the same directory, or if either one sits inside the other. See [local files](#local-files).
 - LANGUAGES - the languages to fetch, comma separated and matched case-insensitively, e.g. `eng_us,ger_de`. Defaults to unset, which fetches every language the source offers — all fourteen, exactly as it always has. Narrowing this reduces what is downloaded on every localization update, not just what is written. See [languages](#languages).
 - DEFAULT_LANGUAGE - the language `/api` answers with when a request names none, or names one this deployment did not fetch. Defaults to `eng_us`. Always fetched regardless of `LANGUAGES`.
 - DATA_PATH - used to set the directory where game data assets are stored. When run as a docker container, this should be defined as a volume with an absolute path on the local host, such as `-v $(pwd)/statCalcData:/app/statCalcData`.  The default value is the `statCalcData` directory in the current working directory, which in docker is `/app`.
@@ -148,8 +148,10 @@ One configuration, four uses:
 `LOCAL_DATA_PATH` is **input**. It is read and never written to, so a snapshot you pinned is still
 the snapshot you pinned however long the service runs against it. `DATA_PATH` remains the service's
 own working directory and is where everything it produces goes — mount it read-write as usual. The
-two must be different directories, and the service refuses to start if they are not, because a
-source that overwrote its own input would quietly destroy the thing a pin exists to preserve.
+two must be separate directories, neither one inside the other, and the service refuses to start if
+they are not, because a source that wrote into its own input would quietly destroy the thing a pin
+exists to preserve. `DATA_PATH=/data/swgoh/cache` under `LOCAL_DATA_PATH=/data/swgoh` is the easy
+version of that mistake to make, and it is refused like any other.
 
 ## What the directory holds
 
@@ -445,8 +447,8 @@ affects — a comlink supplying only localization is never told about `USE_ITEMS
 your log is a warning worth acting on.
 
 [Local files](#local-files) are the one source that can stop the service instead of warning it.
-`LOCAL_DATA_PATH` unset or naming something unreadable, `LOCAL_DATA_PATH` and `DATA_PATH` naming the
-same directory, or a file in the input directory that cannot be used — each of those is a
+`LOCAL_DATA_PATH` unset or naming something unreadable, `LOCAL_DATA_PATH` and `DATA_PATH` overlapping,
+or a file in the input directory that cannot be used — each of those is a
 configuration you are standing next to, will not fix itself, and would otherwise be discovered as
 `/api` quietly answering from the bundled data instead. The same problems arising later, once the
 service is running and serving, are logged and retried rather than fatal.

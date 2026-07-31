@@ -466,6 +466,28 @@ describe('unusable input', () => {
     }
   });
 
+  // What the message says at startup has to be what actually happens. The service exits here, so a
+  // sentence promising another check in five minutes describes a process that will not exist to make
+  // it -- and it is the sentence an operator reads before deciding whether to wait or to intervene.
+  it('does not promise a retry that startup will not live to make', async () => {
+    const directories = scratch();
+
+    try {
+      write(directories.input, 'eng_us.json', { 1: { name: 'Health' } });
+
+      await quietly(async () => {
+        await assert.rejects(() => builderFor(directories).init(), (error) => {
+          assert.doesNotMatch(error.message, /next check/);
+          assert.match(error.message, /stopping rather than starting up/);
+
+          return true;
+        });
+      });
+    } finally {
+      directories.remove();
+    }
+  });
+
   // The version file is not data, but a version that cannot be read is a check that fails on every
   // poll from here on. Better said once, at startup, than logged every five minutes forever.
   it('stops the service at startup when the version file will not parse', async () => {
@@ -506,7 +528,8 @@ describe('unusable input', () => {
       write(directories.input, 'eng_us.json', { 1: { name: 'Health' } });
 
       await quietly(async () => {
-        await assert.rejects(() => result.builder.updateCheck());
+        // And here the retry is real, so the message says so.
+        await assert.rejects(() => result.builder.updateCheck(), /the next check will try again/);
       });
 
       // Still serving, still able to answer, and the failure arrived as an error to log rather than
@@ -543,6 +566,52 @@ describe('configuring the local source', () => {
         }),
         /overwrite its own input/
       );
+    } finally {
+      directories.remove();
+    }
+  });
+
+  // Equality is the obvious half of that mistake and nesting is the half that gets made: a working
+  // directory inside the input directory is created and filled inside the pin, which is writing to
+  // the input directory however the paths are spelled. Refused whichever one is the parent.
+  it('refuses to start when either directory is inside the other', () => {
+    const directories = scratch();
+
+    try {
+      assert.throws(
+        () => createSources({
+          dataSource: 'local',
+          localDataPath: directories.input,
+          dataPath: path.join(directories.input, 'working')
+        }),
+        /One is inside the other/
+      );
+      assert.throws(
+        () => createSources({
+          dataSource: 'local',
+          localDataPath: path.join(directories.working, 'snapshot'),
+          dataPath: directories.working
+        }),
+        /One is inside the other/
+      );
+    } finally {
+      directories.remove();
+    }
+  });
+
+  // A sibling whose name merely starts with the other's is not nested, and refusing it would refuse
+  // a correct configuration.
+  it('accepts directories that only share a name prefix', () => {
+    const directories = scratch();
+
+    try {
+      const sources = createSources({
+        dataSource: 'local',
+        localDataPath: `${directories.input}-snapshot`,
+        dataPath: directories.input
+      });
+
+      assert.equal(sources.gameDataSource.name, 'local');
     } finally {
       directories.remove();
     }

@@ -20,10 +20,15 @@ const { startFixtureServer, snapshotDirectory } = require('./helpers/app');
 
 let service;
 let inputBefore;
+let workingBefore;
 
 before(async () => {
   service = await startFixtureServer('statCalcData');
   inputBefore = snapshotDirectory(service.localDataPath);
+  // Taken after startup rather than before it, because startup is when the working directory is
+  // legitimately written: the bundle is unpacked into it and the fixture is then adopted over the
+  // top. From here on nothing should touch it, which is what the assertion below is for.
+  workingBefore = snapshotDirectory(service.dataPath);
 });
 
 after(async () => {
@@ -401,6 +406,13 @@ describe('the data directory', () => {
 
     assert.equal(record.gameSource, 'local');
     assert.equal(record.languageSource, 'local');
+  });
+
+  // Serving is a read. /api answers from data already in memory, and the working directory is
+  // written only by startup and by an update that found something new -- so a request that changes
+  // anything on disk is a request doing work it has no business doing.
+  it('is not modified by serving requests', () => {
+    assert.deepEqual(snapshotDirectory(service.dataPath), workingBefore);
   });
 });
 

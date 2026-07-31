@@ -18,8 +18,9 @@
 //
 //   - **The input directory is read and never written to.** That is what makes a pinned snapshot a
 //     pin. `DATA_PATH` remains this service's own working directory and is where everything it
-//     produces goes; the two must not be the same directory, or the source would overwrite its own
-//     input, and that is rejected at startup rather than discovered as a corrupted snapshot.
+//     produces goes; the two must not be the same directory, nor may either sit inside the other, or
+//     the source would write into its own input. That is rejected at startup rather than discovered
+//     as a corrupted snapshot.
 //   - **A half-written file is the normal case, not an edge case.** Inviting a sidecar to write into
 //     this directory invites reading it mid-copy. So a candidate set is read and validated in full
 //     before any of it is adopted: a file that will not parse, or that is not shaped like the thing
@@ -60,6 +61,13 @@ const ABSENT = '<absent>';
 // file it was.
 const LISTED_KEYS = 5;
 
+// Whether two resolved directories are the same one, or one of them is inside the other. Both count
+// as overlapping, because a working directory nested in the input directory gets written into the
+// input directory just as surely as one that *is* it. Compared with a trailing separator on, so that
+// `/data/swgoh-input` is not read as being inside `/data/swgoh`.
+const overlaps = (one, other) =>
+  one === other || one.startsWith(other + path.sep) || other.startsWith(one + path.sep);
+
 module.exports = class LocalSource extends DataSource {
   constructor(options = {}) {
     super('local');
@@ -75,7 +83,7 @@ module.exports = class LocalSource extends DataSource {
       throw new Error(
         `The 'local' source reads its data from LOCAL_DATA_PATH, which is not set. Set it to the ` +
         `directory holding gameData.json and the <language>.json files this service should run ` +
-        `from. It is read and never written to, and it must not be DATA_PATH.`
+        `from. It is read and never written to, and it must not be DATA_PATH or contain it.`
       );
     }
 
@@ -83,13 +91,19 @@ module.exports = class LocalSource extends DataSource {
 
     // Conflating the input directory with the working directory would have this service overwrite
     // the very snapshot it was pointed at, which quietly destroys the thing a pin exists to
-    // preserve. Compared resolved, because `./data` and `data` are the same directory.
-    if (options.dataPath && path.resolve(options.dataPath) === this.path) {
+    // preserve. Nesting is the same mistake wearing a disguise and is refused on the same grounds:
+    // LOCAL_DATA_PATH=/data/swgoh with DATA_PATH=/data/swgoh/cache has this service create a
+    // directory inside the pin and fill it, and "never written to" does not survive that. Compared
+    // resolved, because `./data` and `data` are the same directory.
+    const working = options.dataPath ? path.resolve(options.dataPath) : '';
+
+    if (working && overlaps(working, this.path)) {
       throw new Error(
-        `LOCAL_DATA_PATH and DATA_PATH are both ${this.path}. LOCAL_DATA_PATH is input this ` +
-        `service only ever reads; DATA_PATH is where it writes everything it produces. Pointing ` +
-        `both at one directory would have this service overwrite its own input. Give DATA_PATH a ` +
-        `directory of its own.`
+        `LOCAL_DATA_PATH is ${this.path} and DATA_PATH is ${working}. ` +
+        `${working === this.path ? 'They are one directory' : 'One is inside the other'}, and this ` +
+        `service would then overwrite its own input: LOCAL_DATA_PATH is read and never written to, ` +
+        `while DATA_PATH is where everything this service produces goes. Give DATA_PATH a directory ` +
+        `of its own, outside LOCAL_DATA_PATH.`
       );
     }
 
@@ -102,6 +116,12 @@ module.exports = class LocalSource extends DataSource {
     // swgoh-comlink has no language files here, and a directory with none of them is not a
     // half-written one.
     this.kinds = options.kinds || [KINDS.GAME_DATA, KINDS.LOCALIZATION];
+
+    // Whether startup has got past `validate()`. It decides which consequence a rejection message
+    // names -- see `_consequence()` -- and it starts false because until validation has passed
+    // nothing is being served and an unusable file stops the process rather than costing it an
+    // interval.
+    this.started = false;
   }
 
   describe() {
@@ -144,6 +164,11 @@ module.exports = class LocalSource extends DataSource {
 
     if (kinds.includes(KINDS.LOCALIZATION)) await this._readLocalization();
     if (kinds.includes(KINDS.GAME_DATA)) await this.getGameData();
+
+    // Last, and only on the way out. Everything above ran with nothing being served yet, and so does
+    // anything the entry point tries after this throws -- app.js answers a failed `init()` by
+    // attempting an update, and that attempt is still part of a startup that is about to exit.
+    this.started = true;
   }
 
   // An identity for a directory that has no version of its own to report, and a change signal for
@@ -238,8 +263,7 @@ module.exports = class LocalSource extends DataSource {
     if (languages.length === 0) {
       throw new Error(
         `${this.describe()} holds no language files. This source expects one <language>.json per ` +
-        `language -- eng_us.json, ger_de.json -- alongside ${GAME_DATA_FILE}. The localization ` +
-        `already in use is unaffected and the next check will try again.`
+        `language -- eng_us.json, ger_de.json -- alongside ${GAME_DATA_FILE}. ${this._consequence()}`
       );
     }
 
@@ -253,7 +277,7 @@ module.exports = class LocalSource extends DataSource {
       throw new Error(
         `${this.describe()} holds none of the languages this deployment asked for ` +
         `(${this.languages.describe()}). It holds ${languages.map(({ language }) => language).join(', ')}. ` +
-        `The localization already in use is unaffected and the next check will try again.`
+        `${this._consequence()}`
       );
     }
 
@@ -364,13 +388,25 @@ module.exports = class LocalSource extends DataSource {
   }
 
   // One wording for every way a file in this directory can be unusable, because the sentence after
-  // the detail is the important half: whatever else has happened, the data already in use has not
-  // been touched. At startup this is fatal instead, and `validate()` says so in its own words.
+  // the detail is the important half.
   _reject(name, detail) {
-    throw new Error(
-      `${name} in ${this.path} could not be used: ${detail}. A file being written as this was read ` +
-      `looks exactly like this, so nothing from this directory has been adopted, the data already ` +
-      `in use is unaffected, and the next check will try again.`
-    );
+    throw new Error(`${name} in ${this.path} could not be used: ${detail}. ${this._consequence()}`);
+  }
+
+  // That important half, and the only part of a rejection that depends on when it was said. Once the
+  // service is running, an unusable file costs an interval and nothing else. At startup it costs the
+  // startup: nothing has been served, there is no data in use to be reassured about, and app.js
+  // exits rather than listening -- so promising a next check would tell the operator the opposite of
+  // what is about to happen.
+  _consequence() {
+    if (!this.started) {
+      return `Nothing here can be served, so this service is stopping rather than starting up on ` +
+        `data it could not read. Complete or repair the file, or point LOCAL_DATA_PATH at a ` +
+        `directory that is whole, and start it again.`;
+    }
+
+    return `A file being written as this was read looks exactly like this, so nothing from this ` +
+      `directory has been adopted, the data already in use is unaffected, and the next check will ` +
+      `try again.`;
   }
 };
