@@ -14,7 +14,7 @@ For further help using this tool see the [wiki](https://github.com/swgoh-utils/s
 - GAME_DATA_SOURCE - where game data specifically comes from. Same values as `DATA_SOURCE`, and defaults to it. Set this only if game data should come from somewhere other than localization. See [the gamedata repository](#the-gamedata-repository).
 - LOCALIZATION_SOURCE - where localization specifically comes from. Same values as `DATA_SOURCE`, and defaults to it. Game data and localization have independent versions and can be sourced independently, so a local swgoh-comlink can be paired with community-published localization or the reverse.
 - GAMEDATA_URL - the base url the `gamedata` source reads files from. Defaults to `https://raw.githubusercontent.com/swgoh-utils/gamedata/main`, which is the published repository. Point it at a mirror, a fork, or a pinned branch of the same layout if you cannot reach raw.githubusercontent.com or want to control when data moves.
-- LOCAL_DATA_PATH - the directory the `local` source reads its data from. Required when `local` is selected for either kind of data, and has no default. It is **read and never written to**, and it must not be `DATA_PATH` — the service refuses to start if the two are the same directory, or if either one sits inside the other. See [local files](#local-files).
+- LOCAL_DATA_PATH - the directory the `local` source reads its data from. Required when `local` is selected for either kind of data, and has no default. Either this service's own layout or a clone of the `swgoh-utils/gamedata` repository, read as-is; which one it is is detected from the directory's contents, so there is nothing to configure. It is **read and never written to**, and it must not be `DATA_PATH` — the service refuses to start if the two are the same directory, or if either one sits inside the other. See [local files](#local-files).
 - LANGUAGES - the languages to fetch, comma separated and matched case-insensitively, e.g. `eng_us,ger_de`. Defaults to unset, which fetches every language the source offers — all fourteen, exactly as it always has. Narrowing this reduces what is downloaded on every localization update, not just what is written. See [languages](#languages).
 - DEFAULT_LANGUAGE - the language `/api` answers with when a request names none, or names one this deployment did not fetch. Defaults to `eng_us`. Always fetched regardless of `LANGUAGES`.
 - DATA_PATH - used to set the directory where game data assets are stored. When run as a docker container, this should be defined as a volume with an absolute path on the local host, such as `-v $(pwd)/statCalcData:/app/statCalcData`.  The default value is the `statCalcData` directory in the current working directory, which in docker is `/app`.
@@ -120,6 +120,11 @@ too, so a language added upstream is fetched without this service being changed.
 is deliberately never fetched is `Loc_Key_Mapping`, which is a client-UI alias table containing no
 stat name keys at all — reading it could only ever produce an empty result.
 
+If you would rather control *when* that data moves, or cannot reach GitHub from the host at all,
+`git clone` the repository and point [`LOCAL_DATA_PATH`](#local-files) at the clone. It is read
+exactly as cloned — same envelope, same brotli files, same streaming decode — so pinning to a known
+commit is a checkout and a restart rather than a conversion step.
+
 # Local files
 
 Point the service at a directory and it runs from what is in it, fetching nothing of its own:
@@ -138,12 +143,13 @@ are not needed and are not read.
 One configuration, four uses:
 
 - **Air-gapped operation.** No egress, and nothing in the log about the services it is not talking to.
+  [How](#running-with-no-outbound-access).
 - **A sidecar feed.** Another process owns fetching, writes files into the directory, and the service
   picks them up on the ordinary update interval.
 - **Development and test fixtures.** Run the real service against a committed directory with nothing
   to stand up. This service's own test suite does exactly that.
 - **Disaster recovery.** Pin to a known-good snapshot when upstream publishes something broken,
-  without rolling back the image.
+  without rolling back the image. [How](#pinning-to-a-known-good-snapshot).
 
 `LOCAL_DATA_PATH` is **input**. It is read and never written to, so a snapshot you pinned is still
 the snapshot you pinned however long the service runs against it. `DATA_PATH` remains the service's
@@ -155,8 +161,12 @@ version of that mistake to make, and it is refused like any other.
 
 ## What the directory holds
 
-The layout is the one this service writes into `DATA_PATH`, so the simplest way to produce one is to
-take a copy of a working deployment's data directory:
+Two layouts are accepted and **you do not tell the service which one you have** — it reads that out
+of the directory. There is no variable for it, because a variable that can disagree with the files
+eventually will.
+
+**This service's own layout**, which is what it writes into `DATA_PATH`, so the simplest way to
+produce one is to copy a working deployment's data directory:
 
 ```
 gameData.json      required — game data in built form, as this service writes it
@@ -165,13 +175,82 @@ ger_de.json
 dataVersion.json   optional — see below
 ```
 
-Anything else in the directory is ignored. Files are recognised by their names: `<language>.json` for
-a name shaped like a locale token, so a language added later needs no configuration. `LANGUAGES`
-works here as it does everywhere else — a narrowed deployment reads only the files it wants.
+**A clone of [`swgoh-utils/gamedata`](#the-gamedata-repository)**, exactly as cloned, with nothing
+done to it:
 
-(A directory obtained by cloning [`swgoh-utils/gamedata`](#the-gamedata-repository) is a different
-shape — brotli-compressed localization and a `{version, data}`-wrapped game data file — and is not
-accepted by this release.)
+```
+gameData.json              required — the {version, data} envelope that repository publishes
+Loc_ENG_US.txt.json.br     one per language, brotli, keyed by the game's own name keys
+Loc_GER_DE.txt.json.br
+allVersions.json           optional — its gameVersion and localeVersion, see below
+```
+
+Everything else that repository publishes — the other ninety-odd collection files, `README.md`,
+`.git` — is ignored. So is `Loc_Key_Mapping.txt.json.br`, which matches the localization name pattern
+but is a client-UI alias table with no stat name in it.
+
+The brotli localization files are decoded **as a stream**, one language at a time, and the whole
+decoded document is never in memory: a real language file is 12–30 MB decoded and this service wants
+about a hundred keys out of it, so what is resident while one is read is a 64 KB chunk and the ~1.5 KB
+it will write out. That is the same reader the [gamedata repository](#the-gamedata-repository) source
+uses over the network.
+
+`LANGUAGES` works here as it does everywhere else, in both layouts — a narrowed deployment reads only
+the files it wants, which on a clone is the difference between decoding two files and decoding
+fourteen.
+
+A directory that matches neither layout, or matches one and is missing something that layout needs,
+is refused with a message naming **what was found and what was expected** — not "unrecognised data
+directory", which only tells you to go looking.
+
+## Pinning to a known-good snapshot
+
+When upstream publishes something broken, the recovery does not involve rebuilding or rolling back
+your image:
+
+```sh
+git clone https://github.com/swgoh-utils/gamedata /data/swgoh-pin
+cd /data/swgoh-pin && git checkout <a commit from before it broke>
+```
+
+```sh
+DATA_SOURCE=local
+LOCAL_DATA_PATH=/data/swgoh-pin
+DATA_PATH=/data/swgoh-work        # separate directory, mounted read-write
+```
+
+Restart. The service reads the clone as-is, says at startup which layout it found, and stays on that
+snapshot for as long as you leave it there — it never writes into `LOCAL_DATA_PATH`, so
+`git status` in that directory stays clean and the pin stays the pin.
+
+To come off the pin, drop `DATA_SOURCE`/`LOCAL_DATA_PATH` and restart. Nothing about `DATA_PATH`
+needs clearing: the next check compares versions and updates what has actually moved.
+
+If you would rather pin a version you know worked *here*, copy the running deployment's `DATA_PATH`
+somewhere and point `LOCAL_DATA_PATH` at that instead. That is the other layout, and it is read the
+same way.
+
+## Running with no outbound access
+
+The clone is also how an air-gapped host gets its data. On a machine that does have access:
+
+```sh
+git clone --depth 1 https://github.com/swgoh-utils/gamedata gamedata
+tar cf gamedata.tar gamedata          # ~25 MB; the .git directory is what --depth 1 keeps small
+```
+
+Copy it across by whatever means you have, unpack it, and point at it:
+
+```sh
+DATA_SOURCE=local
+LOCAL_DATA_PATH=/data/gamedata
+DATA_PATH=/data/swgoh-work
+```
+
+With both kinds of data on `local` the service opens no socket to anything. To refresh, `git pull`
+on the connected machine, copy the directory across again, and the service picks it up on its next
+check — no restart. `git pull` into the live directory works too, and a check that lands mid-pull
+costs one interval rather than corrupting anything (see below).
 
 ## How a change is noticed
 
@@ -179,17 +258,18 @@ Change detection is polling, on `UPDATE_INTERVAL`, exactly like every other sour
 plus each file's size and modification time. There is deliberately no filesystem watching, which is
 unreliable across container volume mounts — which is precisely where this runs.
 
-A directory has no version of its own to publish, so the service derives one from what it finds:
-`dataVersion.json`'s version strings if the directory carries them, together with the identity of the
+A directory has no version of its own to publish, so the service derives one from what it finds: the
+version the directory declares if it declares one — `dataVersion.json` in this service's own layout,
+`allVersions.json`'s `gameVersion` and `localeVersion` in a clone — together with the identity of the
 files themselves. Both halves count. A snapshot with no version file at all is still identified, so
 an unchanged one is not re-read and a changed one is; and a sidecar that rewrites the data without
-bumping `dataVersion.json` has still published new data, so that is noticed too. Game data and
+bumping the version file has still published new data, so that is noticed too. Game data and
 localization are identified separately, so new game data does not send unchanged language files
 around the update path again.
 
 Size and modification time stand in for the bytes. A snapshot swapped for another of exactly the same
 size with the modification time preserved is the one case this misses — which is a good reason to
-write a `dataVersion.json` alongside a snapshot you produce yourself.
+keep the version file alongside a snapshot rather than trimming it out.
 
 ## Half-written files, and what is checked
 
@@ -212,6 +292,13 @@ serve to let you switch off the thing protecting you. What differs is only the c
 The checks are the same ones the [gamedata repository](#the-gamedata-repository) payload gets: game
 data must have all six sections, none of them empty, with every unit's mastery table resolving, and
 each language file must be a map of stat id to name.
+
+On a clone there is a little more to check and it costs nothing, because the manifest has already
+been read. A brotli file caught mid-copy fails to decode and says so. An uncompressed one decodes
+happily right up to wherever it was cut off, so the reader also tracks whether the document actually
+ended. And `allVersions.json` lists a version per file precisely to expose a partial upload — a clone
+taken while that repository was mid-upload carries files at two different versions at once, and it is
+refused rather than adopted as current.
 
 # Languages
 
@@ -473,21 +560,25 @@ a full cold start and update from local files, so "makes no outbound calls" is a
 outbound calls away rather than by inspection. Another changes the fixture directory under a running
 service and waits for `/api` to answer differently, which is the sidecar story end to end.
 
-The fixture is a slice of the game data bundled in `src/statCalcData.zip` — six units and two
-languages — and is committed. Regenerate it with `node test/fixtures/generate.js` after refreshing
-the bundled zip, then re-check the stat values pinned in `test/api.test.js` against the new data.
+There are two committed fixtures and they hold the same data: `test/fixtures/statCalcData` in this
+service's own layout, and `test/fixtures/gamedataClone` in the layout a clone of the gamedata
+repository has — the second derived from the first, so a test can assert that both produce
+byte-identical output and mean it. Regenerate both with `node test/fixtures/generate.js` after
+refreshing the bundled zip, then re-check the stat values pinned in `test/api.test.js` against the
+new data.
 
 The [gamedata repository](#the-gamedata-repository) tests stand up a loopback HTTP server that
 behaves the way raw.githubusercontent.com was measured to behave — gzip negotiation, and a
 different entity tag per content encoding — so what they pin is the real conditional-request and
 backoff behaviour rather than a restatement of the code. Nothing in the suite reaches the internet.
 
-One test in it is a memory test, and it is there because streaming the localization decode is a
+Two tests in it are memory tests, and they are there because streaming the localization decode is a
 requirement that a later change could satisfy on paper while quietly breaking — `JSON.parse` is one
-line away and every other test would still pass. It generates a 400MB localization document, reads
+line away and every other test would still pass. Each generates a 400MB localization document, reads
 it in a child process, and asserts that peak resident memory stayed below the size of the document,
-which is a thing you cannot do while holding it. It takes about two seconds and needs nothing
-installed.
+which is a thing you cannot do while holding it. One reads it over HTTP and one reads it off disk
+through `LOCAL_DATA_PATH`, because those are separate readers over the same layout. They take about
+two seconds each and need nothing installed.
 
 `npm test` deliberately does not cover the *whole update's* memory, which needs docker, a real
 update and several minutes. That is `npm run test:memory`, described under

@@ -56,6 +56,9 @@ module.exports = class LocalizationScanner {
     // The `version` the file declares, once it has been read.
     this.version = undefined;
 
+    // How many containers have been opened, against how many are still open -- see `complete`.
+    this.opened = 0;
+
     this.frames = [];
     this.inString = false;
     this.escaped = false;
@@ -135,6 +138,19 @@ module.exports = class LocalizationScanner {
     if (start >= 0) this.raw += text.slice(start);
   }
 
+  // Whether what has been written amounts to a whole document: something was opened, everything
+  // that was opened has been closed, and no string was left hanging. This is the closest thing to a
+  // completeness check a reader-for-one-shape can offer, and it is deliberately cheap -- it says
+  // nothing about whether the document was well formed, only that it did not stop in the middle.
+  //
+  // It exists for the case a file on disk presents and a response body does not: a copy caught part
+  // way through. A truncated brotli stream fails to decode and reports itself; a truncated plain
+  // JSON file decodes perfectly and yields the version and however many pairs had been written,
+  // which would otherwise be adopted as a complete language.
+  get complete() {
+    return this.opened > 0 && this.frames.length === 0 && !this.inString;
+  }
+
   _frame() {
     return this.frames[this.frames.length - 1];
   }
@@ -147,6 +163,7 @@ module.exports = class LocalizationScanner {
 
     if (parent) parent.expectValue = false;
 
+    this.opened++;
     this.frames.push(frameFor(character, key));
   }
 

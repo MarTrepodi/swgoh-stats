@@ -26,67 +26,18 @@
 // decode to roughly 224 MB across fourteen languages and this service wants about a hundred keys out
 // of each, so they are read as a stream feeding an incremental scanner -- see ./localizationScanner,
 // which is where the reasoning and the measurements for that sit.
-
-const { StringDecoder } = require('string_decoder');
+//
+// What the repository publishes -- the file names, the envelope, the streaming decode -- lives in
+// ./gamedataFiles, because the same layout arrives on disk when an operator clones the repository
+// and points LOCAL_DATA_PATH at it. This file is that layout fetched over HTTP; ./localLayouts is
+// the same layout read from a directory.
 
 const DataSource = require('./dataSource');
 const { GamedataRepository } = require('./gamedataRepository');
-const LocalizationScanner = require('./localizationScanner');
+const { GAME_DATA_FILE, LOCALIZATION_FILE, localizationFiles, isEnvelope, scanLocalization } = require('./gamedataFiles');
 const { assertBuiltGameData } = require('../gameDataShape');
 const { isSameVersion } = require('../dataVersion');
-const { collectStatName } = require('../localization');
-const { localizationMap } = require('../statEnums');
 const { LanguageSelection } = require('../languages');
-
-// Derived from the manifest, never hard-coded: the repository renamed `Loc_ENG_US.txt.json` to
-// `Loc_ENG_US.txt.json.br` within the last quarter and deleted the old name, and `units.json` and
-// `effect.json` went the same way. `gameData.json` is plain today and the `.br` alternative costs
-// one character to accept.
-const GAME_DATA_FILE = /^gameData\.json(\.br)?$/;
-
-// `Loc_ENG_US.txt.json.br` -> `eng_us`. Deliberately loose about the locale token, for the same
-// reason ../languages does not validate one: no source publishes a list of its locales worth
-// trusting, and a language this service has never heard of should arrive rather than be filtered
-// out by a pattern written before it existed.
-const LOCALIZATION_FILE = /^Loc_([A-Za-z][A-Za-z0-9]*_[A-Za-z0-9]+)\.txt\.json(\.br)?$/;
-
-// Published alongside the fourteen languages and matching the pattern above, but not localization:
-// it is a client-UI alias and format-string table, 313 entries of which not one is a stat name key.
-// Nothing in it can resolve anything this service looks up, so fetching it would cost a request and
-// a decode to arrive at an empty result.
-const KEY_MAPPING_FILE = /^Loc_Key_Mapping\.txt\.json(\.br)?$/i;
-
-// The localization keys worth accumulating a value for, which is what the scanner is given so that
-// the other ~70,000 values in each file are walked past rather than built. Every accepted key,
-// including the compatibility aliases, because which one a given snapshot carries is exactly what
-// this cannot know in advance.
-const WANTED_KEYS = new Set(Object.keys(localizationMap));
-
-// Every language the manifest publishes, newest naming preferred, as { language, name, version }.
-//
-// File names come from here rather than from this code, and the same is now true of the *language
-// list*: this source needs no equivalent of the comlink source's hard-coded locale set, because the
-// manifest names exactly what exists. A language added upstream is fetched without this service
-// being changed.
-const localizationFiles = (manifest) => {
-  const byLanguage = new Map();
-
-  for (const file of manifest.matching(LOCALIZATION_FILE)) {
-    if (KEY_MAPPING_FILE.test(file.name)) continue;
-
-    const language = file.name.match(LOCALIZATION_FILE)[1].toLowerCase();
-    const already = byLanguage.get(language);
-
-    // Both names published at once is what a migration looks like -- the repository listed the
-    // plain and the compressed variants side by side for three months -- and the compressed one is
-    // the one that survived.
-    if (already && !file.name.endsWith('.br')) continue;
-
-    byLanguage.set(language, { language: language, name: file.name, version: file.version });
-  }
-
-  return [...byLanguage.values()];
-};
 
 module.exports = class GamedataSource extends DataSource {
   constructor(options = {}) {
@@ -139,7 +90,7 @@ module.exports = class GamedataSource extends DataSource {
 
     // `{version, data}` is the envelope this repository puts around every collection it publishes.
     // A payload without it is not this repository's game data, whatever else it may be.
-    if (!payload || typeof payload !== 'object' || !('data' in payload)) {
+    if (!isEnvelope(payload)) {
       throw new Error(
         `${file.name} from ${this.describe()} is not the {version, data} envelope this source ` +
         `expects, so its game data has been rejected and the data already in use is unaffected.`
@@ -169,7 +120,11 @@ module.exports = class GamedataSource extends DataSource {
   async *getLocalization(versionString) {
     const manifest = await this.repository.manifest();
 
-    const published = localizationFiles(manifest);
+    // File names come from the manifest rather than from this code, and so does the *language
+    // list*: this source needs no equivalent of the comlink source's hard-coded locale set, because
+    // the manifest names exactly what exists. A language added upstream is fetched without this
+    // service being changed.
+    const published = localizationFiles(manifest.matching(LOCALIZATION_FILE));
 
     // The repository has renamed its localization files before -- and deleted the old names -- so
     // publishing none under any name this service recognises is a thing that can actually happen,
@@ -282,17 +237,12 @@ module.exports = class GamedataSource extends DataSource {
   // brotli -- and StringDecoder turns those into text without splitting a multi-byte character
   // across a chunk boundary. What comes out the other end is the ~59 pairs this service wanted.
   async _readLocalization(fileName) {
-    const entries = {};
-    const scanner = new LocalizationScanner(WANTED_KEYS, (key, value) => collectStatName(entries, key, value));
-    const decoder = new StringDecoder('utf8');
-
     const stream = await this.repository.open(fileName);
 
-    try {
-      for await (const chunk of stream) scanner.write(decoder.write(chunk));
+    let scanned;
 
-      const tail = decoder.end();
-      if (tail) scanner.write(tail);
+    try {
+      scanned = await scanLocalization(stream);
     } catch (error) {
       // A connection dropped part way through, or a body that would not decompress. Named, because
       // an unadorned zlib message says nothing about which file or which host.
@@ -304,13 +254,13 @@ module.exports = class GamedataSource extends DataSource {
     // that decoded without one is not this repository's localization -- an error page served with a
     // 200 is what that usually is -- and letting it through would record a version against a
     // language file with nothing in it.
-    if (!scanner.version) {
+    if (!scanned.version) {
       throw new Error(
         `${fileName} from ${this.describe()} is not the {version, data} envelope this source ` +
         `expects, so it has been rejected and the localization already in use is unaffected.`
       );
     }
 
-    return { version: scanner.version, entries: entries };
+    return scanned;
   }
 };

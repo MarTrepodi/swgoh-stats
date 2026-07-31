@@ -1,8 +1,10 @@
 // A directory of files as a data source.
 //
-// `LOCAL_DATA_PATH` names a directory holding this service's own emitted layout -- `gameData.json`,
-// an optional `dataVersion.json`, and one `<language>.json` per language -- and the service runs
-// from it. One configuration, four uses, and the contract below has to serve all four:
+// `LOCAL_DATA_PATH` names a directory and the service runs from it. Two layouts are accepted and
+// both are read as-is, with no conversion step and no preparation script: this service's own emitted
+// layout, and a directory obtained by cloning swgoh-utils/gamedata. Which one a directory is in is
+// worked out from what is actually in it -- see ./localLayouts, where that decision and both readers
+// live. One configuration, four uses, and the contract below has to serve all four:
 //
 //   - **Air-gapped operation.** With both kinds set to `local` nothing in this service reaches the
 //     network: no swgoh-comlink client is constructed, no manifest is polled, and nothing is
@@ -12,7 +14,8 @@
 //     update interval.
 //   - **Development and test fixtures.** The suite runs the real service over a committed directory,
 //     with no external service to stand up and no test-only branch in the production code.
-//   - **Disaster recovery.** Pin to a known-good snapshot when upstream publishes something broken.
+//   - **Disaster recovery.** Pin to a known-good snapshot when upstream publishes something broken --
+//     clone the community repository at a known-good commit, point at it, restart.
 //
 // Three rules shape the implementation, and all three are load-bearing:
 //
@@ -31,35 +34,23 @@
 //     consequence: unusable input is fatal at startup -- see `validate()` -- and non-fatal
 //     afterwards, where the data already in use is what matters.
 //
-// Change is detected by polling: the version file plus each file's size and modification time, on
-// `UPDATE_INTERVAL`, exactly as every other source is polled. Filesystem watching is deliberately
-// not used -- it is unreliable across container volume mounts, which is precisely where this
-// feature is meant to run.
-//
-// This file handles this service's own layout. A directory cloned from swgoh-utils/gamedata is a
-// different shape and is ticket 09's business.
+// Change is detected by polling: the version the directory declares plus each file's size and
+// modification time, on `UPDATE_INTERVAL`, exactly as every other source is polled. Filesystem
+// watching is deliberately not used -- it is unreliable across container volume mounts, which is
+// precisely where this feature is meant to run.
 
 const fs = require('fs');
 const path = require('path');
 
 const DataSource = require('./dataSource');
-const { assertBuiltGameData } = require('../gameDataShape');
-const { contentVersion, FIELDS, KINDS } = require('../dataVersion');
-const { LanguageSelection, isLanguageName } = require('../languages');
-
-const GAME_DATA_FILE = 'gameData.json';
-const VERSION_FILE = 'dataVersion.json';
-const JSON_SUFFIX = '.json';
+const { detect, listing, NativeLayout, GamedataLayout } = require('./localLayouts');
+const { contentVersion, KINDS } = require('../dataVersion');
+const { LanguageSelection } = require('../languages');
 
 // What a missing file contributes to a content version. A directory that has no game data yet still
 // has to identify itself, and it has to identify itself differently once the file appears -- so
 // "absent" is a value that gets hashed like any other rather than a reason to report nothing.
 const ABSENT = '<absent>';
-
-// How many offending keys a rejection message lists before it stops. A file that is wholly the wrong
-// shape has every key wrong, and sixty of them in a log line buries the sentence that says which
-// file it was.
-const LISTED_KEYS = 5;
 
 // Whether two resolved directories are the same one, or one of them is inside the other. Both count
 // as overlapping, because a working directory nested in the input directory gets written into the
@@ -83,7 +74,8 @@ module.exports = class LocalSource extends DataSource {
       throw new Error(
         `The 'local' source reads its data from LOCAL_DATA_PATH, which is not set. Set it to the ` +
         `directory holding gameData.json and the <language>.json files this service should run ` +
-        `from. It is read and never written to, and it must not be DATA_PATH or contain it.`
+        `from, or to a clone of the swgoh-utils/gamedata repository. It is read and never written ` +
+        `to, and it must not be DATA_PATH or contain it.`
       );
     }
 
@@ -157,13 +149,26 @@ module.exports = class LocalSource extends DataSource {
     // cannot be served is reported while somebody is watching rather than as wrong stat calculations
     // later. It costs one extra pass over the input at startup and nothing at all after that.
     //
-    // The versions go first because they are what the poller asks for, and a `dataVersion.json` that
-    // will not parse would otherwise fail every check from here on without ever having been named at
+    // The versions go first because they are what the poller asks for, and a version file that will
+    // not parse would otherwise fail every check from here on without ever having been named at
     // startup.
-    await this.getVersions();
+    const input = await this._inspect();
+    await this.getVersions(input);
 
-    if (kinds.includes(KINDS.LOCALIZATION)) await this._readLocalization();
+    // Which layout the directory turned out to be in, said once, at startup. An operator who copied
+    // the wrong directory in learns it here rather than from a stat name that never arrives.
+    if (input.markers.length > 0) {
+      console.log(`The files in ${this.path} are ${input.layout.constructor.label()}.`);
+    }
+
+    // Game data first, because reading it reads and checks the language files too when this source
+    // supplies them -- see `getGameData` -- so a second pass would decode the same files again. That
+    // is free on this service's own ~1.5 KB language files and is emphatically not on a clone of the
+    // repository, where one language is 12-30 MB of brotli.
     if (kinds.includes(KINDS.GAME_DATA)) await this.getGameData();
+    if (kinds.includes(KINDS.LOCALIZATION) && !(kinds.includes(KINDS.GAME_DATA) && this.kinds.includes(KINDS.LOCALIZATION))) {
+      await this._readLocalization();
+    }
 
     // Last, and only on the way out. Everything above ran with nothing being served yet, and so does
     // anything the entry point tries after this throws -- app.js answers a failed `init()` by
@@ -174,30 +179,35 @@ module.exports = class LocalSource extends DataSource {
   // An identity for a directory that has no version of its own to report, and a change signal for
   // one that does.
   //
-  // A version file is honoured but is not on its own enough: a sidecar that rewrites the data
-  // without touching `dataVersion.json` has still published new data, and a version that did not
-  // move reads as unchanged forever. So both go into the hash -- the version the directory declares
-  // if it declares one, and what the files themselves look like -- and the two cases the ticket
-  // names both come out right: a directory carrying no version file is identified purely by its
-  // content, and one carrying a version file is identified by that version *and* its content.
+  // A declared version is honoured but is not on its own enough: a sidecar that rewrites the data
+  // without touching the version file has still published new data, and a version that did not move
+  // reads as unchanged forever. So both go into the hash -- the version the directory declares if it
+  // declares one, and what the files themselves look like -- and every case comes out right. A
+  // directory carrying no version file is identified purely by its content; one carrying a version
+  // file is identified by that version *and* its content. Both layouts have a version file to read
+  // and neither is required to have one: this service's own `dataVersion.json`, and a clone's
+  // `allVersions.json`.
   //
   // Size and modification time stand in for the bytes, which is what the spec settled on and what
   // keeps a poll cheap. It is a weaker signal than hashing the files themselves: a snapshot swapped
   // for another of exactly the same size, with the modification time preserved, is missed. That
   // costs one interval's freshness in a case nothing in this service can distinguish from no change
-  // at all, and it is the reason a version file is worth writing alongside a snapshot.
+  // at all, and it is the reason a version file is worth keeping alongside a snapshot.
   //
   // The two kinds are hashed separately, over their own files, so a new `gameData.json` does not
   // send fourteen unchanged language files round the update path again.
-  async getVersions() {
-    const input = await this._inspect();
-    const declared = (kind) => String(input.declared[FIELDS[kind].version] || '');
+  async getVersions(input) {
+    input = input || await this._inspect();
 
     return {
-      latestGamedataVersion: contentVersion(KINDS.GAME_DATA, declared(KINDS.GAME_DATA), input.gameData),
+      latestGamedataVersion: contentVersion(
+        KINDS.GAME_DATA,
+        input.declared[KINDS.GAME_DATA],
+        input.gameData ? input.gameData.identity : ABSENT
+      ),
       latestLocalizationBundleVersion: contentVersion(
         KINDS.LOCALIZATION,
-        declared(KINDS.LOCALIZATION),
+        input.declared[KINDS.LOCALIZATION],
         // Every language file present, not only the wanted ones. The version identifies the
         // snapshot, not this deployment's selection -- narrowing LANGUAGES is not a change to the
         // data on disk, and widening it is already noticed by ../dataVersion comparing the
@@ -207,33 +217,31 @@ module.exports = class LocalSource extends DataSource {
     };
   }
 
-  // Already-built game data, read whole and checked before it is handed over. The check is
-  // ../gameDataShape's, the same one the gamedata repository's payload gets, and for the same
-  // reason: this service did not build this data and nothing guarantees the thing that did agrees
-  // with it.
+  // Already-built game data, read and checked before it is handed over. What "read" means is the
+  // layout's business: bare in this service's own directory, wrapped in a `{version, data}` envelope
+  // in a clone of the repository. What comes back is the same thing either way.
   //
   // The candidate set here is the *directory*, not the file. Game data is adopted first and
-  // localization second, so validating only `gameData.json` would let a snapshot caught mid-copy --
+  // localization second, so validating only the game data would let a snapshot caught mid-copy --
   // game data written, the ninth language still being written -- replace the game data in use and
   // then fail, which is precisely the partially-adopted data this must not produce. So the language
   // files are read and checked first, before any of this is handed back, and one that will not parse
-  // stops the game data being adopted as well. It costs ~20 KB of reads on a game data update: this
-  // service's own language files are about 1.5 KB each, which is the only reason the whole set can
-  // be treated as one candidate.
+  // stops the game data being adopted as well.
   //
-  // The reverse does not need arranging. A `gameData.json` that fails ends the update where it
-  // stands, so the localization pass is never reached.
+  // The reverse does not need arranging. Game data that fails ends the update where it stands, so
+  // the localization pass is never reached.
   //
   // `versionString` is not compared against anything. There is nothing here to compare it to -- the
   // version this source reports is derived from these very bytes, so it cannot disagree with them.
+  // A version the *directory* declares is a different matter and is cross-checked by the layout.
   async getGameData(versionString) {
-    if (this.kinds.includes(KINDS.LOCALIZATION)) await this._readLocalization();
+    const input = await this._inspect();
 
-    const data = await this._readJSON(GAME_DATA_FILE);
+    if (this.kinds.includes(KINDS.LOCALIZATION)) await this._readLocalization(input);
 
-    assertBuiltGameData(data, `${GAME_DATA_FILE} in ${this.path}`);
+    if (!input.gameData) this._rejectLayout(input, 'it holds no game data file');
 
-    return data;
+    return input.layout.readGameData(input.gameData, input.declared[KINDS.GAME_DATA]);
   }
 
   // One language at a time, default language first, and nothing yielded until every one of them has
@@ -247,27 +255,25 @@ module.exports = class LocalSource extends DataSource {
   // Reading the whole set before handing any of it back is the one place this source departs from
   // the interface's "yield each and let it go", and it is deliberate. A sidecar mid-copy is the case
   // this feature invites, and adopting the eight languages that were already written while rejecting
-  // the ninth is exactly the partially-adopted data the ticket forbids. It is affordable only
-  // because of what these files are: this service's own output keeps the ~100 stat name keys it
-  // looks for and discards the other ~70,000, so a language file is about 1.5 KB and all fourteen
-  // together are ~20 KB. A source whose languages were the 12-30 MB the game publishes could not
-  // make this trade, which is why ./gamedataSource does not.
+  // the ninth is exactly the partially-adopted data the ticket forbids.
+  //
+  // What is accumulated is affordable in both layouts, because it is the *output* rather than the
+  // input: about 1.5 KB per language, ~20 KB for all fourteen, since only the ~100 stat name keys
+  // this service looks for are kept. In this service's own layout that is also all that is ever
+  // read. In a clone of the repository the input is 12-30 MB of brotli per language -- and it is
+  // streamed, so one chunk of it is resident at a time and never a whole file, which is what lets
+  // the same whole-directory candidate rule hold there too.
   //
   // It is a method rather than the generator's body because a game data update needs the same work
   // done for its own reasons -- see `getGameData` -- and because an async generator does nothing at
   // all until something pulls on it, which would quietly turn a validating call that never iterates
   // into a no-op.
-  async _readLocalization() {
-    const { languages } = await this._inspect();
+  async _readLocalization(input) {
+    input = input || await this._inspect();
 
-    if (languages.length === 0) {
-      throw new Error(
-        `${this.describe()} holds no language files. This source expects one <language>.json per ` +
-        `language -- eng_us.json, ger_de.json -- alongside ${GAME_DATA_FILE}. ${this._consequence()}`
-      );
-    }
+    if (input.languages.length === 0) this._rejectLayout(input, 'it holds no localization files');
 
-    const selected = languages.filter(({ language }) => this.languages.includes(language));
+    const selected = input.languages.filter(({ language }) => this.languages.includes(language));
 
     // An update that completes having fetched nothing would record this version as done and never
     // retry it, leaving /api with no language to answer in. Reachable by pointing LANGUAGES or
@@ -276,7 +282,7 @@ module.exports = class LocalSource extends DataSource {
     if (selected.length === 0) {
       throw new Error(
         `${this.describe()} holds none of the languages this deployment asked for ` +
-        `(${this.languages.describe()}). It holds ${languages.map(({ language }) => language).join(', ')}. ` +
+        `(${this.languages.describe()}). It holds ${input.languages.map(({ language }) => language).join(', ')}. ` +
         `${this._consequence()}`
       );
     }
@@ -289,15 +295,23 @@ module.exports = class LocalSource extends DataSource {
     ];
 
     const candidate = [];
-    for (const { language, name } of ordered) {
-      candidate.push({ language: language, entries: await this._readLanguage(name) });
+    for (const file of ordered) {
+      candidate.push({
+        language: file.language,
+        entries: await input.layout.readLanguage(file, input.declared[KINDS.LOCALIZATION])
+      });
     }
 
     return candidate;
   }
 
   // Everything about the directory that a version can be derived from, gathered in one pass: one
-  // readdir and one stat per file, whichever kind is asking.
+  // readdir, the layout worked out from the names, and one stat per file the layout cares about.
+  //
+  // The layout is decided on every inspection rather than remembered, because the directory is
+  // expected to change under a running service. A sidecar writes into it, and an operator recovering
+  // from a bad upstream release swaps one snapshot for another -- possibly in the other layout, which
+  // is the whole point of accepting two.
   async _inspect() {
     let names;
 
@@ -310,81 +324,45 @@ module.exports = class LocalSource extends DataSource {
       );
     }
 
+    const { Layout, markers } = detect(names);
+    const layout = new Layout({ path: this.path, reject: (name, detail) => this._reject(name, detail) });
+
     const identify = async (name) => {
       const { size, mtimeMs } = await fs.promises.stat(path.join(this.path, name));
 
       return `${name}:${size}:${mtimeMs}`;
     };
 
-    const languages = [];
-
-    for (const name of names) {
-      if (!name.endsWith(JSON_SUFFIX)) continue;
-
-      // Which files are languages is decided by the shape of their names, using the same rule
-      // ../languages applies to a configured one. gameData.json, dataVersion.json and statEnum.json
-      // are not locale tokens and fall out without needing to be listed, and so does anything else
-      // an operator happens to keep in the directory.
-      const language = name.slice(0, -JSON_SUFFIX.length).toLowerCase();
-      if (!isLanguageName(language)) continue;
-
-      languages.push({ language: language, name: name, identity: await identify(name) });
-    }
-
-    return {
-      declared: names.includes(VERSION_FILE) ? await this._readJSONObject(VERSION_FILE) : {},
-      gameData: names.includes(GAME_DATA_FILE) ? await identify(GAME_DATA_FILE) : ABSENT,
-      languages: languages
-    };
+    return { ...await layout.inspect({ names: names, identify: identify }), names, markers, layout };
   }
 
-  // A `<language>.json` as this service writes them: a flat map of stat id to localized stat name.
-  //
-  // The checks are what tell a complete file from one still being written, and they are the only
-  // thing that does -- a truncated JSON document almost always fails to parse, and one that does not
-  // fails to be an object of strings. They also catch a directory in the wrong layout, which is the
-  // other way this goes wrong: the raw localization the game publishes is keyed by name key rather
-  // than stat id and wraps its contents in an envelope, so it lands here rather than being served as
-  // stat names nothing can look up.
-  async _readLanguage(name) {
-    const entries = await this._readJSONObject(name);
-    const keys = Object.keys(entries);
-
-    if (keys.length === 0) this._reject(name, 'it holds no stat names at all');
-
-    const unnamed = keys.filter(key => typeof entries[key] !== 'string');
-
-    if (unnamed.length > 0) {
-      const listed = unnamed.slice(0, LISTED_KEYS);
-      const remainder = unnamed.length - listed.length;
-
-      this._reject(
-        name,
-        `${listed.join(', ')}${remainder > 0 ? `, and ${remainder} more` : ''} ` +
-        `${unnamed.length === 1 ? 'is' : 'are'} not stat names. This source expects one file per ` +
-        `language mapping stat id to name, as this service writes them into DATA_PATH`
+  // A directory that is not, or is not wholly, either accepted layout. The message has to name what
+  // was found as well as what was expected: "unrecognised data directory" sends an operator hunting
+  // through a mount they cannot see from here, and the thing they need told is almost always which
+  // of the two shapes this service thought it was looking at.
+  _rejectLayout({ markers, names, layout }, detail) {
+    // Nothing in the directory identified either layout, so naming one of them would be a guess.
+    if (markers.length === 0) {
+      throw new Error(
+        `${this.path} is not a data directory this service recognises: ${detail}, and it holds ` +
+        `${listing(names)} -- nothing that identifies either accepted layout. This service reads ` +
+        `either ${NativeLayout.label()} (${NativeLayout.expects()}) or ${GamedataLayout.label()} ` +
+        `(${GamedataLayout.expects()}). ${this._consequence()}`
       );
     }
 
-    return entries;
-  }
+    const other = layout.constructor === NativeLayout ? GamedataLayout : NativeLayout;
+    const strays = other.markers(names);
 
-  async _readJSON(name) {
-    try {
-      return JSON.parse(await fs.promises.readFile(path.join(this.path, name), { encoding: 'utf8' }));
-    } catch (error) {
-      this._reject(name, error.message);
-    }
-  }
-
-  async _readJSONObject(name) {
-    const contents = await this._readJSON(name);
-
-    if (!contents || typeof contents !== 'object' || Array.isArray(contents)) {
-      this._reject(name, `it is ${Array.isArray(contents) ? 'an array' : typeof contents} rather than an object`);
-    }
-
-    return contents;
+    throw new Error(
+      `${this.path} holds ${layout.constructor.label()} -- ${listing(markers)} -- but ${detail}. ` +
+      `That layout is ${layout.constructor.expects()}.` +
+      (strays.length > 0
+        ? ` It also holds ${listing(strays)}, which belong to ${other.label()}: a directory has to be ` +
+          `one layout or the other, and this one has been read as the first.`
+        : '') +
+      ` ${this._consequence()}`
+    );
   }
 
   // One wording for every way a file in this directory can be unusable, because the sentence after
