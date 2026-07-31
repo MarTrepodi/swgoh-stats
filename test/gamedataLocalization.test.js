@@ -244,6 +244,59 @@ describe('language subsetting on the gamedata repository', () => {
       await repository.close();
     }
   });
+
+  // Wanting only languages this repository does not publish leaves nothing to fetch, and an update
+  // that quietly fetches nothing is worse than one that fails: the version would be recorded as
+  // done, so it would never be retried, and /api would have no language to answer with.
+  it('refuses a pass that would fetch nothing, rather than recording an empty update', async () => {
+    const repository = await startPublishing({ languages: ['ENG_US', 'GER_DE'] });
+
+    try {
+      const source = sourceFor(repository, {
+        languageSelection: new LanguageSelection({ languages: 'klingon_qo', defaultLanguage: 'klingon_qo' })
+      });
+
+      await assert.rejects(
+        () => collect(source),
+        /publishes none of the languages this deployment asked for/
+      );
+
+      // And it worked that out from the manifest, without asking for a file that cannot exist.
+      assert.ok(!repository.requests.some(({ path }) => /^\/Loc_/.test(path)));
+    } finally {
+      await repository.close();
+    }
+  });
+
+  // ../src/languages puts the default language first so the language every request falls back to is
+  // on disk before any other is attempted. The manifest lists files alphabetically, so honouring
+  // that rule here is a reordering rather than something that falls out for free.
+  it('fetches the default language before any other, whatever order the manifest lists', async () => {
+    const repository = await startPublishing({ languages: ['CHS_CN', 'ENG_US', 'GER_DE', 'THA_TH'] });
+
+    try {
+      const source = sourceFor(repository, {
+        languageSelection: new LanguageSelection({ defaultLanguage: 'tha_th' })
+      });
+
+      const produced = await collect(source);
+
+      // tha_th sorts last in the manifest and is fetched first regardless.
+      assert.equal(produced[0].language, 'tha_th');
+      assert.equal(
+        repository.requests.map(({ path }) => path).filter(path => /^\/Loc_/.test(path))[0],
+        '/Loc_THA_TH.txt.json.br'
+      );
+
+      // The rest still arrive -- ordering is all that changed.
+      assert.deepEqual(
+        produced.map(({ language }) => language).sort(),
+        ['chs_cn', 'eng_us', 'ger_de', 'tha_th']
+      );
+    } finally {
+      await repository.close();
+    }
+  });
 });
 
 // The memory invariant, measured rather than asserted. Streaming is a requirement of this source

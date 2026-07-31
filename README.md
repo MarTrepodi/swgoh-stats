@@ -220,19 +220,21 @@ game data phase on its own. It is the cheapest way to keep game data up to date 
 
 `DATA_SOURCE=gamedata` takes localization off swgoh-comlink as well, so a cold start fetches the
 game data and all fourteen localization files from that one place. A full cold start of exactly that
-configuration — empty `DATA_PATH`, live repository, all fourteen languages — **peaked at 158–165MB,
-and at 135MB with `LANGUAGES=eng_us`**, completing in a few seconds.
+configuration — empty `DATA_PATH`, live repository, all fourteen languages — **peaked at 55–63MB in
+a 512MB container, 12% of the budget**, completing in a few seconds. With `LANGUAGES=eng_us` it
+peaked at 52–55MB.
 
-Those two figures are the one pair in this section not produced by `scripts/memory-test.sh`, because
-they were taken on a development host rather than in a container: same code, same live repository,
-peak resident memory sampled in-process on Node 26 / macOS. Treat them as the shape of the answer
-rather than as container numbers — they sit alongside ~44MB for the game data phase alone, so the
-fourteen-language localization pass is costing on the order of 30MB on top of it, which is what the
-streaming decode is for. Re-run them in a container with:
+Those figures sit alongside ~44MB for the game data phase alone, so the fourteen-language
+localization pass costs roughly 15–20MB on top of it. The more telling comparison is the other one:
+**fourteen languages cost about 7MB more than one**, against 224MB of decoded text. That flatness is
+what the streaming decode buys, and it is why this configuration has the most headroom of any in
+this section. Reproduce it with:
 
 ```sh
 npm run test:memory -- --source gamedata
 ```
+
+Add `--port` with a free one if the default host port is already taken.
 
 Updating in place over an existing set of game data costs more than a cold start, because the
 current game data stays resident while the new data is fetched and built. With `USE_ITEMS=true`
@@ -289,7 +291,7 @@ npm run test:memory -- --source gamedata --env LOCALIZATION_SOURCE=comlink \
   --client-url http://your-comlink:3000
 
 # Everything from the gamedata repository, in a 512MB container. Needs no swgoh-comlink at all,
-# which is why no --client-url is passed.
+# which is why no --client-url is passed. Expected to report a peak around 55-63MB.
 npm run test:memory -- --source gamedata
 ```
 

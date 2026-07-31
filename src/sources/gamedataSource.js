@@ -182,7 +182,30 @@ module.exports = class GamedataSource extends DataSource {
       );
     }
 
-    const files = published.filter(({ language }) => this.languages.includes(language));
+    const selected = published.filter(({ language }) => this.languages.includes(language));
+
+    // Wanting languages this repository does not publish is the same failure as it publishing none:
+    // an update that fetches nothing. Left to complete quietly it would record this version as
+    // fetched with no languages at all, so it would never be retried and /api would have nothing to
+    // answer with. Reachable by pointing DEFAULT_LANGUAGE or LANGUAGES at locales this repository
+    // does not carry, which ../dataBuilder also warns about after the pass -- but a warning is not
+    // enough when the result is an empty, permanently-recorded update.
+    if (selected.length === 0) {
+      throw new Error(
+        `${this.describe()} publishes none of the languages this deployment asked for ` +
+        `(${this.languages.describe()}). It publishes ${published.map(({ language }) => language).join(', ')}. ` +
+        `The localization already in use is unaffected and the next check will try again.`
+      );
+    }
+
+    // The default language goes first, so the language every request can fall back to is on disk
+    // before any other is attempted -- the rule ../languages states and comlinkSource honours. The
+    // manifest lists files alphabetically, which would otherwise leave the fallback until whenever
+    // its name happens to sort.
+    const files = [
+      ...selected.filter(({ language }) => language === this.languages.defaultLanguage),
+      ...selected.filter(({ language }) => language !== this.languages.defaultLanguage)
+    ];
 
     // Checked for all of them before any of them is fetched. The manifest's per-file entries exist
     // to expose partial upload state, and the fourteen languages move in lockstep upstream -- so a
@@ -229,7 +252,7 @@ module.exports = class GamedataSource extends DataSource {
     // having a bad minute -- and completing quietly would record this version as fetched with
     // nothing to show for it, leaving /api with no languages to serve until the version moves again.
     // Ending the pass keeps what is already on disk and retries on the next check.
-    if (files.length > 0 && failures.length === files.length) {
+    if (failures.length === files.length) {
       throw new Error(
         `No localization at all could be read from ${this.describe()} ` +
         `(${failures[0].error.message}). The localization already in use is unaffected and the next ` +
