@@ -500,6 +500,23 @@ module.exports = class DataBuilder {
         }
       }
 
+      // A pass that produced nothing is a failed pass, whatever it did or did not throw. The
+      // default language is always in the requested set, so an empty result is never a narrow
+      // configuration -- it is every language failing, or every language decoding to no stat name
+      // at all, which is the upstream-rename case at its extreme. Recording the version anyway
+      // would be the quietest possible failure: nothing else compares as changed, so the version
+      // this never fetched would never be fetched again, and both warnings below early-return on
+      // exactly this input so nothing would say so. The gamedata and local sources already throw
+      // here; this is the one path that did not.
+      if (produced.length === 0) {
+        throw new Error(
+          `${this.localizationSource.describe()} produced no localization at version ` +
+          `${versionString}: nothing was written, so the data already on disk is being kept and ` +
+          `this will be retried. Either no language could be fetched, or none of them contained ` +
+          `any of the stat name keys in src/statEnumMap.json.`
+        );
+      }
+
       // Recorded once the pass has finished, and not before. A pass that throws part way -- a source
       // caught mid-upload, a host asking to be left alone -- leaves the record naming the version
       // that is still on disk. Marking it up front instead would remember a version this never

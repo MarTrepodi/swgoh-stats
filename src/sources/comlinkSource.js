@@ -164,10 +164,33 @@ module.exports = class ComlinkSource extends DataSource {
   async getGameData(versionString) {
     let gameData;
 
-    if (this.useItems) {
-      console.log(`Fetching game data using items parameter`);
-      gameData = await this.clientStub.getGameDataWithItems(versionString, GAME_DATA_ITEMS, INCLUDE_PVE_UNITS);
-    } else if (this.useSegments) {
+    // USE_ITEMS is what the startup warning tells a memory-constrained operator to set, and it is
+    // the only setting that brings a comlink update inside 512 MB. But `items` is a newer parameter
+    // than this service's oldest supported swgoh-comlink, and an instance that predates it refuses
+    // the request outright. Taking the advice must not be the thing that breaks the update, so a
+    // refusal falls back to the request this service has always made -- the same detect, warn once,
+    // and stop asking shape the locale suffix uses -- rather than propagating.
+    if (this.useItems && !this.itemsUnsupported) {
+      try {
+        console.log(`Fetching game data using items parameter`);
+        gameData = await this.clientStub.getGameDataWithItems(versionString, GAME_DATA_ITEMS, INCLUDE_PVE_UNITS);
+      } catch (error) {
+        this.itemsUnsupported = true;
+        console.warn(
+          `${this.describe()} would not serve game data by items (${error.message}), so the ` +
+          `${this.useSegments ? 'segmented' : 'whole'} request is being made instead. That works, ` +
+          `but it is what USE_ITEMS was set to avoid: it peaked at ${this.useSegments ? '~719MB' : 'over 512MB'} ` +
+          `where items peaks at ~315MB, so an update may be killed on a memory constrained host. ` +
+          `A newer swgoh-comlink accepts the items parameter.`
+        );
+      }
+    }
+
+    if (gameData !== undefined) {
+      return buildData(gameData);
+    }
+
+    if (this.useSegments) {
       const { GameDataSegment } = await this.clientStub.getEnums();
 
       const collections = [
