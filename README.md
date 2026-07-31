@@ -94,7 +94,10 @@ out of the 70,000 in each and writes roughly 1.5KB per language. So they are nev
 Each file is decoded as it arrives, feeding a scanner that keeps only the keys this service is
 looking for, and one language is finished and written out before the next is asked for. Measured
 across a full fourteen-language update, that is **113MB against 305MB** for reading each file and
-then parsing it, at a cost of about 600ms over all fourteen. The uncompressed variants of those
+then parsing it, at a cost of about 600ms over all fourteen. Those two are host-process figures
+taken on macOS, not container figures, and are quoted only against each other — the ratio is the
+point. In a 512MB container the whole `DATA_SOURCE=gamedata` update, game data and all fourteen
+languages, peaks at **57.8MB**, with the localization phase itself at 53.0MB. The uncompressed variants of those
 files no longer exist upstream, so brotli is not optional here and there is no fallback to configure.
 
 What it costs to keep up to date is close to nothing. Change detection reads one 5,512-byte file
@@ -477,6 +480,8 @@ in a container with a hard memory limit and no swap. Every figure in this table 
 | `USE_SEGMENTS=true` | ~580MB | **killed by the OOM killer** |
 | `USE_ITEMS=true` | ~315MB | completes, with roughly 195MB to spare |
 | `GAME_DATA_SOURCE=gamedata` | ~44MB | completes; also completes in a 128MB container |
+| `DATA_SOURCE=gamedata` (no swgoh-comlink) | ~58MB | completes; also completes in a 128MB container |
+| `DATA_SOURCE=local` (files on disk) | ~52MB | completes |
 
 A killed run has no peak to report — only the last reading before the kill, which is a lower bound.
 The `USE_SEGMENTS=true` figure is therefore its peak in a 1GB container, where it completes.
@@ -540,7 +545,24 @@ memory limit and no swap, waits for a full cold-start update to finish, and repo
 from the container's own cgroup (`memory.peak`, a kernel high-water mark) rather than from
 `docker stats`, which misses the peak when the kill is abrupt.
 
-One command per row of the table above, in the same order:
+**A cold start only measures anything while the bundled data is stale.** The image ships current
+data, so on a freshly built image the container starts, finds it already has the version
+swgoh-comlink reports, does no update at all, and the harness reports
+`the container performed no game data update, so nothing was measured`. To measure a real update,
+give the container a `DATA_PATH` holding older data and let it update in place — which is also the
+heavier and more realistic case, since the data being replaced stays resident while the new data is
+fetched:
+
+```sh
+# Any older set of this service's own files: gameData.json, dataVersion.json, <lang>.json.
+mkdir -p /tmp/stale && cp /path/to/old/statCalcData/*.json /tmp/stale/
+npm run test:memory -- --volume /tmp/stale:/app/statCalcData --client-url http://your-comlink:3000 --env USE_ITEMS=true
+```
+
+The update rewrites that directory, so reset it between runs or the second run has nothing to do.
+
+One command per row of the table above, in the same order — each needs the `--volume` above once
+the bundled data is current:
 
 ```sh
 # The default configuration in a 512MB container. Expected to be killed by the OOM killer.
