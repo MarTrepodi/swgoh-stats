@@ -36,6 +36,10 @@ module.exports = class DataBuilder {
     this.updateInterval = options.updateInterval || 5; // in minutes
 
     this._version = {};
+
+    // Which source/kind pairs have already been reported as reporting no version, so that a source
+    // which cannot answer keeps saying so at most once rather than once every polling interval.
+    this._unversionedSources = new Set();
   }
 
   getLanguages() {
@@ -51,19 +55,57 @@ module.exports = class DataBuilder {
   // The versions currently available upstream, asking each source only about the kind of data it
   // supplies.
   async _availableVersions() {
+    let versions;
+
     if (this.gameDataSource === this.localizationSource) {
-      return await this.gameDataSource.getVersions();
+      versions = await this.gameDataSource.getVersions();
+    } else {
+      const [gameVersions, localizationVersions] = await Promise.all([
+        this.gameDataSource.getVersions(),
+        this.localizationSource.getVersions()
+      ]);
+
+      versions = {
+        latestGamedataVersion: gameVersions.latestGamedataVersion,
+        latestLocalizationBundleVersion: localizationVersions.latestLocalizationBundleVersion
+      };
     }
 
-    const [gameVersions, localizationVersions] = await Promise.all([
-      this.gameDataSource.getVersions(),
-      this.localizationSource.getVersions()
-    ]);
+    this._warnUnversioned(versions);
 
-    return {
-      latestGamedataVersion: gameVersions.latestGamedataVersion,
-      latestLocalizationBundleVersion: localizationVersions.latestLocalizationBundleVersion
-    };
+    return versions;
+  }
+
+  // A source that resolves without a version for the kind it supplies has not reported "unchanged",
+  // it has reported nothing -- and nothing compares as unchanged forever, so that data is kept and
+  // never refreshed again. Only the startup check says so, once; the poller skips a kind it was
+  // told nothing about and is silent from then on. A source whose upstream publishes no version of
+  // its own is expected to derive one from the content it would serve -- `contentVersion()` in
+  // ./dataVersion -- rather than report none, and this is where that expectation stops being only a
+  // comment on the source interface.
+  //
+  // Said once per source and kind. A source that cannot report a version cannot report one on the
+  // next poll either, and repeating this every interval would bury the first one.
+  _warnUnversioned(versions) {
+    const kinds = [
+      ['latestGamedataVersion', 'game data', this.gameDataSource],
+      ['latestLocalizationBundleVersion', 'localization', this.localizationSource]
+    ];
+
+    for (const [key, label, source] of kinds) {
+      if (versions[key]) continue;
+
+      const reported = `${source.name}:${key}`;
+      if (this._unversionedSources.has(reported)) continue;
+      this._unversionedSources.add(reported);
+
+      console.warn(
+        `The ${label} source (${source.describe()}) reported no version. The ${label} on disk will ` +
+        `be kept and never refreshed while that holds, because a version that cannot be compared ` +
+        `reads as unchanged. A source whose upstream publishes no version of its own must derive ` +
+        `one from the content it would serve rather than report none.`
+      );
+    }
   }
 
   async _readGameData() {

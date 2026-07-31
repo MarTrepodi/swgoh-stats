@@ -248,3 +248,179 @@ describe('a real update check over a directory written by an older release', () 
     assert.ok(logged.some(line => /No localization update needed.*mpomIBgkS/.test(line)), logged.join('\n'));
   });
 });
+
+// The rules above pin the decision. This pins what the decision actually causes, which is the point
+// of taking it: a game version bump that leaves localization where it was must fetch no
+// localization at all. That is the single largest memory saving in this effort, and a decision that
+// is taken correctly and then ignored costs exactly as much as one taken wrongly -- so it is
+// asserted against a real DataBuilder, over a real data directory, by counting what the source was
+// actually asked for and which files came out different.
+describe('an update where only one of the two versions moved', () => {
+  // The sources are plain instance fields on DataBuilder, so a test stands its own in their place
+  // after construction. Nothing in production code knows a test exists.
+  const stubSource = (gameVersion, localizationVersion) => ({
+    name: 'comlink',
+    calls: { getVersions: 0, prepareUpdate: 0, getGameData: 0, getLocalization: 0 },
+    describe() { return 'a stub'; },
+    async getVersions() {
+      this.calls.getVersions++;
+      return { latestGamedataVersion: gameVersion, latestLocalizationBundleVersion: localizationVersion };
+    },
+    async prepareUpdate() { this.calls.prepareUpdate++; },
+    async getGameData() {
+      this.calls.getGameData++;
+      return { unitData: { UPDATEDUNIT: {} } };
+    },
+    async *getLocalization() {
+      this.calls.getLocalization++;
+      for (const language of LEGACY_RECORD.languages) yield { language: language, entries: { 1: 'Health' } };
+    }
+  });
+
+  // Runs one update to completion against a throwaway copy of the fixture and reports everything an
+  // assertion below might want to know about it.
+  const update = async (gameVersion, localizationVersion) => {
+    const workingDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'swgoh-stats-partial-'));
+    const logged = [];
+    const saved = { log: console.log, debug: console.debug, warn: console.warn };
+
+    try {
+      fs.cpSync(FIXTURE, workingDirectory, { recursive: true });
+
+      console.log = (...args) => { logged.push(args.join(' ')); };
+      console.debug = () => {};
+      console.warn = () => {};
+
+      const builder = new DataBuilder({ dataPath: workingDirectory });
+      await builder.init();
+
+      const source = stubSource(gameVersion, localizationVersion);
+      builder.gameDataSource = source;
+      builder.localizationSource = source;
+
+      // No arguments, so the versions come from the source: the whole chain from what upstream says
+      // to what work got done.
+      const updated = await builder.updateCheck();
+
+      const differs = (entry) => {
+        const fixtureFile = path.join(FIXTURE, entry);
+        if (!fs.existsSync(fixtureFile)) return true;
+
+        return fs.readFileSync(path.join(workingDirectory, entry), 'utf8') !== fs.readFileSync(fixtureFile, 'utf8');
+      };
+
+      return {
+        updated: updated,
+        calls: source.calls,
+        logged: logged,
+        rewritten: fs.readdirSync(workingDirectory).sort().filter(differs),
+        record: JSON.parse(fs.readFileSync(path.join(workingDirectory, 'dataVersion.json'), 'utf8'))
+      };
+    } finally {
+      Object.assign(console, saved);
+      fs.rmSync(workingDirectory, { recursive: true, force: true });
+    }
+  };
+
+  describe('when it is the game data version', () => {
+    it('asks for the game data and never asks for localization at all', async () => {
+      const { updated, calls } = await update(NEW_GAME_VERSION, LEGACY_RECORD.language);
+
+      assert.equal(updated, true);
+      assert.equal(calls.getGameData, 1);
+      assert.equal(calls.getLocalization, 0);
+    });
+
+    it('rewrites the game data and the record, and leaves every language file alone', async () => {
+      const { rewritten } = await update(NEW_GAME_VERSION, LEGACY_RECORD.language);
+
+      assert.deepEqual(rewritten, ['dataVersion.json', 'gameData.json']);
+    });
+
+    it('records the new game version without disturbing what it knows about localization', async () => {
+      const { record } = await update(NEW_GAME_VERSION, LEGACY_RECORD.language);
+
+      assert.equal(record.game, NEW_GAME_VERSION);
+      assert.equal(record.gameSource, 'comlink');
+      assert.equal(record.language, LEGACY_RECORD.language);
+      assert.equal(record.languageSource, undefined);
+      assert.deepEqual(record.languages, LEGACY_RECORD.languages);
+    });
+
+    // Half the work is only visibly half the work if the log says which half was skipped.
+    it('says in the log that the localization pass was skipped, and at what version', async () => {
+      const { logged } = await update(NEW_GAME_VERSION, LEGACY_RECORD.language);
+
+      assert.ok(logged.some(line => /No localization update needed.*mpomIBgkS/.test(line)), logged.join('\n'));
+    });
+  });
+
+  describe('when it is the localization version', () => {
+    it('asks for localization and never asks for the game data', async () => {
+      const { updated, calls } = await update(LEGACY_RECORD.game, NEW_LOCALIZATION_VERSION);
+
+      assert.equal(updated, true);
+      assert.equal(calls.getGameData, 0);
+      assert.equal(calls.getLocalization, 1);
+    });
+
+    it('leaves the game data on disk exactly as it was', async () => {
+      const { rewritten } = await update(LEGACY_RECORD.game, NEW_LOCALIZATION_VERSION);
+
+      assert.ok(!rewritten.includes('gameData.json'), `rewritten: ${rewritten.join(', ')}`);
+    });
+
+    it('records the new localization version and rebuilds the language list', async () => {
+      const { record } = await update(LEGACY_RECORD.game, NEW_LOCALIZATION_VERSION);
+
+      assert.equal(record.language, NEW_LOCALIZATION_VERSION);
+      assert.equal(record.languageSource, 'comlink');
+      assert.equal(record.game, LEGACY_RECORD.game);
+      assert.deepEqual(record.languages, LEGACY_RECORD.languages);
+    });
+
+    it('says in the log that the game data pass was skipped, and at what version', async () => {
+      const { logged } = await update(LEGACY_RECORD.game, NEW_LOCALIZATION_VERSION);
+
+      assert.ok(logged.some(line => /No game data update needed.*0\.38\.1/.test(line)), logged.join('\n'));
+    });
+  });
+
+  // A source is required to report a version for the kind it supplies, deriving one from its own
+  // content if its upstream publishes none. One that reports nothing is kept and never refreshed
+  // again, and the poller has no reason to mention it a second time -- so the one mention has to
+  // happen.
+  describe('when the source reported no version at all', () => {
+    it('keeps what is on disk and says out loud that it will never refresh it', async () => {
+      const { updated, calls, rewritten } = await update(undefined, LEGACY_RECORD.language);
+
+      assert.equal(updated, false);
+      assert.equal(calls.getGameData, 0);
+      assert.deepEqual(rewritten, []);
+    });
+
+    it('warns once rather than once per poll', async () => {
+      const warned = [];
+      const saved = { log: console.log, warn: console.warn };
+      const workingDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'swgoh-stats-unversioned-'));
+
+      try {
+        fs.cpSync(FIXTURE, workingDirectory, { recursive: true });
+        console.log = () => {};
+        console.warn = (...args) => { warned.push(args.join(' ')); };
+
+        const builder = new DataBuilder({ dataPath: workingDirectory });
+        builder.gameDataSource = builder.localizationSource = stubSource(undefined, LEGACY_RECORD.language);
+
+        await builder._availableVersions();
+        await builder._availableVersions();
+      } finally {
+        Object.assign(console, saved);
+        fs.rmSync(workingDirectory, { recursive: true, force: true });
+      }
+
+      assert.equal(warned.length, 1, warned.join('\n'));
+      assert.match(warned[0], /game data source/);
+    });
+  });
+});

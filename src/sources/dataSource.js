@@ -29,6 +29,8 @@ module.exports = class DataSource {
   // unchanged snapshot is not refetched and a changed one is noticed. Reporting nothing is not an
   // alternative to hashing; the caller reads a missing version as "upstream could not say" and
   // holds on to what it already has, so data behind a source that reports nothing never updates.
+  // DataBuilder warns once per source and kind when that happens, so the omission is at least
+  // audible rather than a silent decision never to refresh again.
   async getVersions() {
     throw new Error(`The ${this.name} data source cannot report available versions`);
   }
