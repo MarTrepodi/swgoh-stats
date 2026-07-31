@@ -1,0 +1,52 @@
+// The interface every data source presents.
+//
+// A source answers three questions, and nothing else:
+//
+//   - what game data and localization versions are currently available
+//   - give me the game data for a version, in built form
+//   - give me the localization for a version, one language at a time
+//
+// The third is load-bearing rather than stylistic. Yielding one language at a time is how the
+// memory budget is enforced structurally rather than by convention: a source physically cannot
+// hold fourteen languages at once without going out of its way to do so. A source that cannot
+// stream still presents this shape and decodes one language at a time internally.
+//
+// Everything else -- where the data is written, how versions are compared, when an update runs --
+// belongs to DataBuilder and is the same whichever source is in use.
+
+module.exports = class DataSource {
+  constructor(name) {
+    this.name = name;
+  }
+
+  // Resolves to { latestGamedataVersion, latestLocalizationBundleVersion }.
+  // A source is expected to report both even when it only supplies one of them, because the
+  // caller compares each against what it already has on disk.
+  async getVersions() {
+    throw new Error(`The ${this.name} data source cannot report available versions`);
+  }
+
+  // Resolves to game data in the shape the stat calculator consumes: the object with modSetData,
+  // crTables, gpTables, gearData, relicData and unitData. A source whose upstream publishes raw
+  // collections builds them; one whose upstream publishes built data returns it as-is.
+  async getGameData(versionString) {
+    throw new Error(`The ${this.name} data source cannot supply game data`);
+  }
+
+  // Async generator yielding { language, entries } once per language, where `language` is the
+  // lower-cased locale token (eng_us) and `entries` maps stat id to localized stat name.
+  // Implementations must not accumulate languages: yield each and let it go.
+  async *getLocalization(versionString) {
+    throw new Error(`The ${this.name} data source cannot supply localization`);
+  }
+
+  // Run once before an update fetches anything. Nothing is expected of a source here; it exists
+  // so the comlink source can keep making the metadata and enums calls it has always made ahead
+  // of an update, which the spec puts out of scope for removal.
+  async prepareUpdate() {}
+
+  // How this source is named in the startup log.
+  describe() {
+    return this.name;
+  }
+};

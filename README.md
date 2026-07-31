@@ -10,6 +10,9 @@ For further help using this tool see the [wiki](https://github.com/swgoh-utils/s
 - ACCESS_KEY - the access key to use for signing messages to the swgoh-comlink service. Defaults to "" which disables HMAC signing.
 - SECRET_KEY - the secret key to use for signing messages to the swgoh-comlink service. Defaults to "" which disables HMAC signing.
 - CLIENT_URL - the url of the swgoh-comlink service to use for building the game data
+- DATA_SOURCE - where the service gets its data. Accepts `comlink`, `gamedata` or `local`, and defaults to `comlink`, which is where it has always got it. Sets the default for both `GAME_DATA_SOURCE` and `LOCALIZATION_SOURCE`, so for the common case of moving everything at once this is the only variable to set. An unrecognised value stops the service at startup rather than letting it half-start. `gamedata` and `local` are recognised names that are not implemented yet; selecting one reports that plainly.
+- GAME_DATA_SOURCE - where game data specifically comes from. Same values as `DATA_SOURCE`, and defaults to it. Set this only if game data should come from somewhere other than localization.
+- LOCALIZATION_SOURCE - where localization specifically comes from. Same values as `DATA_SOURCE`, and defaults to it. Game data and localization have independent versions and can be sourced independently, so a local swgoh-comlink can be paired with community-published localization or the reverse.
 - DATA_PATH - used to set the directory where game data assets are stored. When run as a docker container, this should be defined as a volume with an absolute path on the local host, such as `-v $(pwd)/statCalcData:/app/statCalcData`.  The default value is the `statCalcData` directory in the current working directory, which in docker is `/app`.
 - UPDATE_INTERVAL - how often to check for game data updates, in minutes.  Defaults to 5 minutes.
 - MAX_LEVEL - defaults to 85
