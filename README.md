@@ -10,7 +10,7 @@ For further help using this tool see the [wiki](https://github.com/swgoh-utils/s
 - ACCESS_KEY - the access key to use for signing messages to the swgoh-comlink service. Defaults to "" which disables HMAC signing.
 - SECRET_KEY - the secret key to use for signing messages to the swgoh-comlink service. Defaults to "" which disables HMAC signing.
 - CLIENT_URL - the url of the swgoh-comlink service to use for building the game data
-- DATA_SOURCE - where the service gets its data. Accepts `comlink`, `gamedata` or `local`, and defaults to `comlink`, which is where it has always got it. Sets the default for both `GAME_DATA_SOURCE` and `LOCALIZATION_SOURCE`, so for the common case of moving everything at once this is the only variable to set. An unrecognised value stops the service at startup rather than letting it half-start. `local` is a recognised name that is not implemented yet, and `gamedata` supplies game data but not yet localization; selecting either for something it cannot do reports that plainly, at startup, with the variable that would fix it.
+- DATA_SOURCE - where the service gets its data. Accepts `comlink`, `gamedata` or `local`, and defaults to `comlink`, which is where it has always got it. Sets the default for both `GAME_DATA_SOURCE` and `LOCALIZATION_SOURCE`, so for the common case of moving everything at once this is the only variable to set — `DATA_SOURCE=gamedata` runs the service with no swgoh-comlink configured at all. An unrecognised value stops the service at startup rather than letting it half-start, as does `local`, which is a recognised name that is not implemented yet.
 - GAME_DATA_SOURCE - where game data specifically comes from. Same values as `DATA_SOURCE`, and defaults to it. Set this only if game data should come from somewhere other than localization. See [the gamedata repository](#the-gamedata-repository).
 - LOCALIZATION_SOURCE - where localization specifically comes from. Same values as `DATA_SOURCE`, and defaults to it. Game data and localization have independent versions and can be sourced independently, so a local swgoh-comlink can be paired with community-published localization or the reverse.
 - GAMEDATA_URL - the base url the `gamedata` source reads files from. Defaults to `https://raw.githubusercontent.com/swgoh-utils/gamedata/main`, which is the published repository. Point it at a mirror, a fork, or a pinned branch of the same layout if you cannot reach raw.githubusercontent.com or want to control when data moves.
@@ -66,19 +66,19 @@ rather than refetching on every poll.
 
 # The gamedata repository
 
-The community publishes the game data this service needs at
-[`swgoh-utils/gamedata`](https://github.com/swgoh-utils/gamedata). Point game data at it and you do
-not need a swgoh-comlink to keep game data current:
+The community publishes both the game data and the localization this service needs at
+[`swgoh-utils/gamedata`](https://github.com/swgoh-utils/gamedata). Point everything at it and you do
+not need a swgoh-comlink at all:
 
 ```sh
-GAME_DATA_SOURCE=gamedata
+DATA_SOURCE=gamedata
 ```
 
-Localization still comes from wherever `LOCALIZATION_SOURCE` says, which unless you change it means
-swgoh-comlink — so this is a configuration that uses both. `DATA_SOURCE=gamedata`, which would move
-localization there as well, is refused at startup for now and says so: that repository publishes
-localization as fourteen brotli files that have to be decoded as a stream to stay inside a small
-container, and that is not built yet.
+That is the whole configuration. Nothing else is required, no `CLIENT_URL`, no access keys, and
+nothing in the service will attempt to reach a swgoh-comlink. If you would rather move only one kind
+of data — community game data with your own comlink's localization, or the reverse — set
+`GAME_DATA_SOURCE` or `LOCALIZATION_SOURCE` instead; each defaults to `DATA_SOURCE`, and game data
+and localization are versioned and fetched independently.
 
 Stats are identical either way. The repository publishes game data **already built** — the same six
 sections this service otherwise assembles from swgoh-comlink's raw collections — so on this path the
@@ -86,6 +86,15 @@ build step is skipped entirely. That is why it is so much cheaper: building game
 most expensive thing this service does, and a full cold-start game data update from the repository
 peaks at **~44MB** in a 512MB container against ~315MB for the same update from swgoh-comlink with
 `USE_ITEMS=true`. See [memory usage](#memory-usage).
+
+Localization is published there as one brotli file per language, and those fourteen files decode to
+around 224MB — the largest single language to 29.6MB — while this service wants about a hundred keys
+out of the 70,000 in each and writes roughly 1.5KB per language. So they are never read whole.
+Each file is decoded as it arrives, feeding a scanner that keeps only the keys this service is
+looking for, and one language is finished and written out before the next is asked for. Measured
+across a full fourteen-language update, that is **113MB against 305MB** for reading each file and
+then parsing it, at a cost of about 600ms over all fourteen. The uncompressed variants of those
+files no longer exist upstream, so brotli is not optional here and there is no fallback to configure.
 
 What it costs to keep up to date is close to nothing. Change detection reads one 5,512-byte file
 (900 bytes gzipped) that carries both the game and localization versions, and reads it
@@ -105,7 +114,10 @@ and pause for longer if it happens again.
 
 File names are read out of the version manifest rather than written into this service. The
 repository renamed its localization files within the last quarter and deleted the old names, so a
-hard-coded name is a liability; a rename is now a no-op here.
+hard-coded name is a liability; a rename is now a no-op here. The *language list* comes from there
+too, so a language added upstream is fetched without this service being changed. The one file that
+is deliberately never fetched is `Loc_Key_Mapping`, which is a client-UI alias table containing no
+stat name keys at all — reading it could only ever produce an empty result.
 
 # Languages
 
@@ -121,9 +133,10 @@ deployment that changes nothing sees nothing change.
 
 The saving is on the wire. Against swgoh-comlink every deployment now asks for one language at a
 time, using the locale suffix the localization endpoint accepts — a single language is a fifteenth
-of the size of the full bundle (2.08 MiB against 32.13 MiB zipped). Narrowing means making one
-request instead of fourteen; it is not a filter applied to a bundle that has already been
-downloaded.
+of the size of the full bundle (2.08 MiB against 32.13 MiB zipped). Against
+[the gamedata repository](#the-gamedata-repository) a language is already its own file, around 1.5MB
+of it. Either way, narrowing means making one request instead of fourteen; it is not a filter
+applied to something that has already been downloaded.
 
 Fetching per language rather than in one bundle is worth having even when you want all fourteen,
 because swgoh-comlink cannot stream a response: whatever is asked for is fully in memory before any
@@ -156,7 +169,8 @@ A few rules are worth knowing before you narrow:
   seventeen locales: it omits four that demonstrably work and adds seven this service has never
   seen, and the set genuinely differs between sources. So a name is validated by attempting the
   fetch; one that produces nothing is named in a warning, and the languages that did arrive are
-  unaffected.
+  unaffected. (On the gamedata repository there is nothing to attempt: the version manifest names
+  every language that exists, so one you asked for that is not there costs no request at all.)
 
 `dataVersion.json` gains a `languagesConfigured` field recording the set that was configured when
 the localization was fetched, which is what makes a widened configuration distinguishable from an
@@ -201,6 +215,24 @@ from [the gamedata repository](#the-gamedata-repository) instead, which publishe
 so the build step — the expensive part — does not run. Measured runs came in at 43.7–44.7MB in a
 512MB container and 42.3MB in a 128MB one, with localization already current, so that figure is the
 game data phase on its own. It is the cheapest way to keep game data up to date by a wide margin.
+
+## Running entirely on the gamedata repository
+
+`DATA_SOURCE=gamedata` takes localization off swgoh-comlink as well, so a cold start fetches the
+game data and all fourteen localization files from that one place. A full cold start of exactly that
+configuration — empty `DATA_PATH`, live repository, all fourteen languages — **peaked at 158–165MB,
+and at 135MB with `LANGUAGES=eng_us`**, completing in a few seconds.
+
+Those two figures are the one pair in this section not produced by `scripts/memory-test.sh`, because
+they were taken on a development host rather than in a container: same code, same live repository,
+peak resident memory sampled in-process on Node 26 / macOS. Treat them as the shape of the answer
+rather than as container numbers — they sit alongside ~44MB for the game data phase alone, so the
+fourteen-language localization pass is costing on the order of 30MB on top of it, which is what the
+streaming decode is for. Re-run them in a container with:
+
+```sh
+npm run test:memory -- --source gamedata
+```
 
 Updating in place over an existing set of game data costs more than a cold start, because the
 current game data stays resident while the new data is fetched and built. With `USE_ITEMS=true`
@@ -250,11 +282,15 @@ npm run test:memory -- --client-url http://your-comlink:3000 --limit 1g --env US
 # USE_ITEMS in a 512MB container. Expected to complete, and to report a peak around 315MB.
 npm run test:memory -- --client-url http://your-comlink:3000 --env USE_ITEMS=true
 
-# Game data from the gamedata repository, in a 512MB container. Expected to report a peak around
-# 44MB. Localization still comes from swgoh-comlink, so this run still needs one -- how much it
-# adds depends on whether localization also had to update.
+# Game data from the gamedata repository with localization still from swgoh-comlink, in a 512MB
+# container. Expected to report a peak around 44MB, plus whatever localization adds if it also
+# had to update.
 npm run test:memory -- --source gamedata --env LOCALIZATION_SOURCE=comlink \
   --client-url http://your-comlink:3000
+
+# Everything from the gamedata repository, in a 512MB container. Needs no swgoh-comlink at all,
+# which is why no --client-url is passed.
+npm run test:memory -- --source gamedata
 ```
 
 Every run also reports what localization alone peaked at, sampled from the moment the service says
@@ -336,8 +372,16 @@ behaves the way raw.githubusercontent.com was measured to behave — gzip negoti
 different entity tag per content encoding — so what they pin is the real conditional-request and
 backoff behaviour rather than a restatement of the code. Nothing in the suite reaches the internet.
 
-`npm test` deliberately does not cover memory, which needs docker, a real update and several
-minutes. That is `npm run test:memory`, described under [memory usage](#memory-usage).
+One test in it is a memory test, and it is there because streaming the localization decode is a
+requirement that a later change could satisfy on paper while quietly breaking — `JSON.parse` is one
+line away and every other test would still pass. It generates a 400MB localization document, reads
+it in a child process, and asserts that peak resident memory stayed below the size of the document,
+which is a thing you cannot do while holding it. It takes about two seconds and needs nothing
+installed.
+
+`npm test` deliberately does not cover the *whole update's* memory, which needs docker, a real
+update and several minutes. That is `npm run test:memory`, described under
+[memory usage](#memory-usage).
 
 # building with docker
 docker build -t swgoh-stats .

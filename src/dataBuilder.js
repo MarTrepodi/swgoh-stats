@@ -437,17 +437,6 @@ module.exports = class DataBuilder {
   async updateLocalizationBundle(versionString) {
     try {
       console.log(`Updating localization to version ${versionString}...`);
-      markUpdated(this._version, KINDS.LOCALIZATION, {
-        version: versionString,
-        source: this.localizationSource.name
-      });
-      // What was asked for, as opposed to what came back. Recorded even when a language fails, so
-      // that a source having a bad minute over one language does not turn every poll from here on
-      // into a full localization fetch; the next version bump retries it.
-      markLanguages(this._version, this.languages.requested);
-      // Rebuilt from what this update actually produces, so the record always names the languages
-      // that are really on disk rather than the ones the last update happened to fetch.
-      this._version.languages = [];
 
       // write out name keys for enums. Written from the canonical nameKey rather than from every
       // accepted one, so that a stat carrying a compatibility alias is still named the same way it
@@ -461,6 +450,7 @@ module.exports = class DataBuilder {
       // One language at a time: each is written out before the next is asked for, so at most one
       // language's worth of decoded localization is live at any moment. Adding languages costs
       // time rather than memory.
+      const produced = [];
       const namedStatIDs = new Set();
       for await (const { language, entries } of this.localizationSource.getLocalization(versionString)) {
         // A source narrows the fetch itself where it can -- that is where the saving is -- but this
@@ -470,10 +460,27 @@ module.exports = class DataBuilder {
 
         if (Object.keys(entries).length > 0) {
           await this.writeFile(language, entries);
-          this._version.languages.push(language);
+          produced.push(language);
           for (const statID of Object.keys(entries)) namedStatIDs.add(statID);
         }
       }
+
+      // Recorded once the pass has finished, and not before. A pass that throws part way -- a source
+      // caught mid-upload, a host asking to be left alone -- leaves the record naming the version
+      // that is still on disk. Marking it up front instead would remember a version this never
+      // fetched, and since nothing else compares as changed, that version would then never be
+      // fetched at all.
+      markUpdated(this._version, KINDS.LOCALIZATION, {
+        version: versionString,
+        source: this.localizationSource.name
+      });
+      // What was asked for, as opposed to what came back. Recorded even when a language fails, so
+      // that a source having a bad minute over one language does not turn every poll from here on
+      // into a full localization fetch; the next version bump retries it.
+      markLanguages(this._version, this.languages.requested);
+      // Rebuilt from what this update actually produced, so the record always names the languages
+      // that are really on disk rather than the ones the last update happened to fetch.
+      this._version.languages = produced;
 
       this._warnUnnamedStats(namedStatIDs);
       this._warnMissingLanguages();

@@ -1,13 +1,10 @@
 // Pins what `GAME_DATA_SOURCE=gamedata` does: which files it asks a raw-file host for, what it
 // does with what comes back, and what it does when the answer is not what it wanted.
 //
-// The stand-in repository below is a real HTTP server behaving the way raw.githubusercontent.com
-// was measured to behave, which is what makes these tests worth having rather than a restatement
-// of the implementation. In particular it reproduces the one thing that quietly breaks conditional
-// requests: **the entity tag depends on the content encoding.** The real host sends
-// `Vary: Authorization,Accept-Encoding` and issues a strong tag for an identity request and a weak
-// one for a gzip-capable request; presenting the wrong one returns 200 with the whole body and
-// nothing anywhere says the conditional request did nothing. So does this one.
+// The stand-in repository these run against (test/helpers/gamedataRepository) is a real HTTP server
+// behaving the way raw.githubusercontent.com was measured to behave, which is what makes these
+// tests worth having rather than a restatement of the implementation. Localization from the same
+// source is pinned separately, in gamedataLocalization.test.js.
 //
 // Three things here matter more than the rest:
 //
@@ -25,10 +22,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const http = require('http');
 const zlib = require('zlib');
-const { createHash } = require('crypto');
-const { once } = require('events');
 
 const statCalculator = require('@swgoh-utils/swgoh-stat-calc');
 
@@ -36,6 +30,7 @@ const GamedataSource = require('../src/sources/gamedataSource');
 const DataBuilder = require('../src/dataBuilder');
 const { createSources } = require('../src/sources');
 const { assertBuiltGameData } = require('../src/gameDataShape');
+const { startRepository } = require('./helpers/gamedataRepository');
 
 const FIXTURE = path.join(__dirname, 'fixtures', 'statCalcData');
 const BUILT_GAME_DATA = JSON.parse(fs.readFileSync(path.join(FIXTURE, 'gameData.json'), 'utf8'));
@@ -57,83 +52,6 @@ const manifestFor = ({ gameVersion = GAME_VERSION, localeVersion = LOCALE_VERSIO
 });
 
 const envelope = (version, data) => ({ version: version, data: data });
-
-// A stand-in for raw.githubusercontent.com, faithful in the two ways that matter: it negotiates
-// gzip, and it issues a different entity tag per encoding and only honours a matching one.
-//
-// `files` maps a path to either a value (serialised as JSON) or a Buffer (served verbatim, for the
-// compressed variants), or to `{ status, headers }` for a host that is refusing to serve.
-const startRepository = async (files) => {
-  const requests = [];
-
-  const server = http.createServer((request, response) => {
-    const name = request.url.replace(/^\//, '');
-    const acceptEncoding = request.headers['accept-encoding'] || '';
-    const gzip = /gzip/.test(acceptEncoding);
-
-    requests.push({
-      path: request.url,
-      acceptEncoding: acceptEncoding,
-      ifNoneMatch: request.headers['if-none-match']
-    });
-
-    const file = files[name];
-
-    if (file === undefined) {
-      response.writeHead(404).end('404: Not Found');
-      return;
-    }
-
-    if (file && file.status) {
-      response.writeHead(file.status, file.headers || {}).end('');
-      return;
-    }
-
-    // A connection that dies part way through a compressed body: half a gzip stream and then the
-    // socket goes away. The decoder notices; the point is what happens next.
-    if (file && file.drop) {
-      const body = zlib.gzipSync(Buffer.from(JSON.stringify(file.drop), 'utf8'));
-      response.writeHead(200, {
-        etag: '"partial"',
-        'content-encoding': 'gzip',
-        'content-length': body.length
-      });
-      // Flushed before the socket goes, so the client gets headers and half a body rather than a
-      // connection that never produced a response at all -- the failure has to land in the decoder.
-      response.write(body.subarray(0, Math.floor(body.length / 2)), () => response.socket.destroy());
-      return;
-    }
-
-    const raw = Buffer.isBuffer(file) ? file : Buffer.from(JSON.stringify(file), 'utf8');
-    const body = gzip ? zlib.gzipSync(raw) : raw;
-    // Weak for the negotiated encoding, strong for identity, exactly as the real host was measured
-    // to do -- and, critically, a different value for each.
-    const etag = gzip
-      ? `W/"${createHash('sha256').update(body).digest('hex')}"`
-      : `"${createHash('sha256').update(body).digest('hex')}"`;
-
-    if (request.headers['if-none-match'] === etag) {
-      response.writeHead(304, { etag: etag, vary: 'Authorization,Accept-Encoding' }).end();
-      return;
-    }
-
-    response.writeHead(200, {
-      etag: etag,
-      vary: 'Authorization,Accept-Encoding',
-      ...(gzip ? { 'content-encoding': 'gzip' } : {})
-    }).end(body);
-  });
-
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-
-  return {
-    url: `http://127.0.0.1:${server.address().port}`,
-    files: files,
-    requests: requests,
-    close: async () => { server.close(); await once(server, 'close'); }
-  };
-};
 
 const sourceFor = (repository) => new GamedataSource({ gamedataUrl: repository.url });
 
@@ -611,11 +529,10 @@ describe('a repository that asks to be left alone', () => {
   });
 });
 
-// The gamedata repository supplies game data and not, yet, localization. An operator who asks for
-// both with one variable has to be told at startup, with the fix in the message -- not part way
-// through an update weeks later.
+// The gamedata repository supplies both kinds of data, which is what makes standalone operation
+// possible: `DATA_SOURCE=gamedata` and no swgoh-comlink configured at all.
 describe('selecting the gamedata repository', () => {
-  it('is accepted for game data', () => {
+  it('is accepted for game data on its own, alongside comlink localization', () => {
     const { gameDataSource, localizationSource } = createSources({
       gameDataSource: 'gamedata',
       localizationSource: 'comlink'
@@ -626,16 +543,21 @@ describe('selecting the gamedata repository', () => {
     assert.match(gameDataSource.describe(), /swgoh-utils\/gamedata/);
   });
 
-  it('is refused for localization, naming the variable that would fix it', () => {
-    assert.throws(() => createSources({ dataSource: 'gamedata' }), (error) => {
-      assert.match(error.message, /does not supply localization/);
-      assert.match(error.message, /DATA_SOURCE selects it/);
-      assert.match(error.message, /LOCALIZATION_SOURCE=comlink/);
-      return true;
-    });
+  // One variable, both kinds, and one instance behind them -- so a change check makes one request
+  // rather than two of the same one.
+  it('is accepted for both kinds at once, sharing a single client', () => {
+    const { gameDataSource, localizationSource } = createSources({ dataSource: 'gamedata' });
 
-    assert.throws(() => createSources({ localizationSource: 'gamedata' }),
-      /LOCALIZATION_SOURCE selects it/);
+    assert.equal(gameDataSource.name, 'gamedata');
+    assert.equal(localizationSource.name, 'gamedata');
+    assert.equal(gameDataSource, localizationSource);
+  });
+
+  it('is accepted for localization on its own, alongside comlink game data', () => {
+    const { gameDataSource, localizationSource } = createSources({ localizationSource: 'gamedata' });
+
+    assert.equal(gameDataSource.name, 'comlink');
+    assert.equal(localizationSource.name, 'gamedata');
   });
 
   it('still refuses a name it does not recognise, and one it has not implemented', () => {

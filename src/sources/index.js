@@ -14,10 +14,10 @@
 // has and retries on the next interval, which is what it has always done.
 //
 // A source can be able to supply one kind of data and not the other, and that is checked here, at
-// startup, rather than discovered part way through an update months later. The gamedata repository
-// is the current example: its game data is published already built and is served today, while its
-// localization needs a streaming brotli decode to stay inside the memory budget and is its own
-// piece of work.
+// startup, rather than discovered part way through an update months later. Nothing in this release
+// is in that position -- `DATA_SOURCE=gamedata` runs the service end to end -- but the check stays,
+// because `local` is a recognised name this version cannot serve at all, and that is a more useful
+// error than a typo.
 
 const ComlinkSource = require('./comlinkSource');
 const GamedataSource = require('./gamedataSource');
@@ -32,7 +32,7 @@ const SOURCE_NAMES = ['comlink', 'gamedata', 'local'];
 
 const IMPLEMENTATIONS = {
   comlink: { source: ComlinkSource, kinds: [KINDS.GAME_DATA, KINDS.LOCALIZATION] },
-  gamedata: { source: GamedataSource, kinds: [KINDS.GAME_DATA] }
+  gamedata: { source: GamedataSource, kinds: [KINDS.GAME_DATA, KINDS.LOCALIZATION] }
 };
 
 // How each kind of data is talked about in an error an operator has to act on: what it is called,
