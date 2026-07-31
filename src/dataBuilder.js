@@ -7,7 +7,8 @@ const pipeline = util.promisify(require('stream').pipeline);
 const { primaryNameKeys } = require('./statEnums');
 const { unnamedStats } = require('./localization');
 const { createSources } = require('./sources');
-const { KINDS, needsUpdate, markUpdated, isSameVersion } = require('./dataVersion');
+const { KINDS, FIELDS, BUNDLED_SOURCE, needsUpdate, markUpdated, isSameVersion } = require('./dataVersion');
+const { bundledDataWarning } = require('./guardrails');
 const ZIP_FILE = path.join(__dirname, `statCalcData.zip`);
 const UNNAMED_STATS_LOGGED = 10;
 
@@ -133,6 +134,14 @@ module.exports = class DataBuilder {
       this.gameData = JSON.parse(await (zip.files['gameData.json'].async('text')));
       await this.writeFile('gameData', this.gameData);
       this._version = JSON.parse(await (zip.files['dataVersion.json'].async('text')));
+      // Stamped onto the record as it is written out, so that the next restart can still tell that
+      // what is on disk came out of the image rather than off the wire. Without this the warning
+      // below would fire once, on the boot that unpacked the zip, and never again -- and a
+      // deployment whose source has never once been reachable is exactly the one that needs
+      // telling every time it starts. Both fields are replaced by markUpdated the moment a real
+      // update lands, so the warning stops on its own.
+      this._version[FIELDS[KINDS.GAME_DATA].source] = BUNDLED_SOURCE;
+      this._version[FIELDS[KINDS.LOCALIZATION].source] = BUNDLED_SOURCE;
       await this.writeFile('dataVersion', this._version);
 
       for (const [relativePath, zipEntry] of Object.entries(zip.files)) {
@@ -185,7 +194,55 @@ module.exports = class DataBuilder {
     }
   }
 
+  // Everything an operator should be told about their configuration before it costs them
+  // anything, asked of each distinct source and told which kinds of data that source supplies. A
+  // setting that only affects data this deployment does not fetch from that source is not
+  // mentioned, because a warning on a correct configuration is how operators learn to ignore all
+  // of them.
+  _warnAboutConfiguration() {
+    for (const source of this._sources()) {
+      const kinds = [];
+      if (source === this.gameDataSource) kinds.push(KINDS.GAME_DATA);
+      if (source === this.localizationSource) kinds.push(KINDS.LOCALIZATION);
+
+      for (const warning of source.warnings(kinds)) console.warn(warning);
+    }
+  }
+
+  // Said whenever /api is about to answer from the zip baked into the image, whether this boot
+  // unpacked it or an earlier one did. The bundled data sat two game versions behind the game
+  // without anyone noticing, because nothing in the log distinguished serving it from serving data
+  // that had actually been fetched. `fallbackReason` is the read error that sent this boot to the
+  // zip, when there was one; on a restart there is none, and the reason is simply that no update
+  // has replaced it since.
+  _warnAboutBundledData(fallbackReason) {
+    const bundled = [
+      [KINDS.GAME_DATA, 'game data'],
+      [KINDS.LOCALIZATION, 'localization']
+    ]
+      .filter(([kind]) => this._version[FIELDS[kind].source] === BUNDLED_SOURCE)
+      .map(([kind, label]) => [label, this._version[FIELDS[kind].version]]);
+
+    if (bundled.length === 0) return;
+
+    console.warn(bundledDataWarning({
+      bundled: bundled,
+      languages: this._version.languages,
+      source: this.gameDataSource === this.localizationSource
+        ? this.gameDataSource.describe()
+        : `${this.gameDataSource.describe()} (game data) and ${this.localizationSource.describe()} (localization)`,
+      reason: fallbackReason
+        ? `There was no usable data in ${this.dataPath} (${fallbackReason})`
+        : `The data in ${this.dataPath} is still the copy unpacked from the image, because no ` +
+          `update has replaced it since`
+    }));
+  }
+
   async init() {
+    // Before anything is read or fetched, so that a configuration heading for an out-of-memory
+    // kill has said so even if this startup goes on to fail for some other reason.
+    this._warnAboutConfiguration();
+
     try {
       // create the data directory if it doesn't exist
       await mkdirp(this.dataPath);
@@ -194,10 +251,13 @@ module.exports = class DataBuilder {
       throw(error);
     }
 
+    let fallbackReason;
+
     try {
       await this._readGameData();
     } catch(error) {
       console.log(`Encountered an error reading the game data: ${error.message}`);
+      fallbackReason = error.message;
 
       try {
         // attempt to read base zipped data included with the calculator
@@ -208,6 +268,8 @@ module.exports = class DataBuilder {
         throw(error);
       }
     }
+
+    this._warnAboutBundledData(fallbackReason);
 
     return this.gameData;
   }

@@ -54,6 +54,15 @@ module.exports = class DataSource {
   // of an update, which the spec puts out of scope for removal.
   async prepareUpdate() {}
 
+  // Anything about this source's configuration an operator should be told at startup, as ready-to
+  // -log strings. `kinds` names which kinds of data this source was actually asked to supply, from
+  // ../dataVersion's KINDS, so a setting is only warned about when it affects data this deployment
+  // really fetches. Most sources have nothing to say; a warning that fires on a correct
+  // configuration is worse than no warning, because it teaches operators to ignore the rest.
+  warnings(kinds = []) {
+    return [];
+  }
+
   // How this source is named in the startup log.
   describe() {
     return this.name;

@@ -151,6 +151,27 @@ address baked into the script. It also checks the data the update produced — t
 `/gameData.json` has every collection the calculator needs, and that `/api/characters` still
 answers — so a run that saves memory by fetching less than it should does not pass.
 
+# Startup warnings
+
+Everything above is documentation, which reaches the operators who read documentation. The service
+also says these things in its own log at startup, because the deployment most likely to be
+OOM-killed during the next game update is the one whose operator has never opened this file.
+
+Three warnings can fire, each naming the setting behind it and the measured figures:
+
+- **Game data is coming from swgoh-comlink with neither `USE_ITEMS` nor `USE_SEGMENTS` set.** That
+  is the fetch path that gets killed in a 512MB container. Stops as soon as either is set.
+- **`USE_UNZIP=true`.** Supported, but unsafe on a constrained host. Stops when it is unset.
+- **The service is serving the data bundled into the image** rather than data it fetched, naming
+  the bundled version and why the configured source was not used. Bundled data is only ever as
+  current as the image, so a deployment stuck on it is computing stats from stale game data. Data
+  unpacked from the bundle is marked `"gameSource": "bundled"` in `dataVersion.json`, so the
+  warning survives a restart and stops on its own as soon as a real update replaces it.
+
+None of these fire on a well-configured deployment. Each is scoped to the data it actually
+affects — a comlink supplying only localization is never told about `USE_ITEMS` — so a warning in
+your log is a warning worth acting on.
+
 # tests
 
 ```sh

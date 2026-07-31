@@ -13,6 +13,8 @@ const { once } = require('events');
 const DataSource = require('./dataSource');
 const buildData = require('../buildData');
 const { collectStatName } = require('../localization');
+const { comlinkMemoryWarning, unzipWarning } = require('../guardrails');
+const { KINDS } = require('../dataVersion');
 
 const INCLUDE_PVE_UNITS = false;
 const GAME_DATA_ITEMS = String(4n | 8n | 32n | 4194304n | 33554432n | 68719476736n | 137438953472n);
@@ -90,6 +92,25 @@ module.exports = class ComlinkSource extends DataSource {
 
   describe() {
     return `swgoh-comlink at ${this.url}`;
+  }
+
+  // Both of this source's warnings are memory warnings, and each is scoped to the kind of data the
+  // setting behind it actually changes: USE_ITEMS and USE_SEGMENTS decide how game data is
+  // fetched, USE_UNZIP decides how localization is fetched. A comlink asked for only one of the two
+  // kinds is therefore never warned about the other, because the setting could not cost it
+  // anything. The wording, and the measured figures in it, live in ../guardrails.
+  warnings(kinds = []) {
+    const warnings = [];
+
+    if (kinds.includes(KINDS.GAME_DATA) && !this.useItems && !this.useSegments) {
+      warnings.push(comlinkMemoryWarning(this.describe()));
+    }
+
+    if (kinds.includes(KINDS.LOCALIZATION) && this.useUnzip) {
+      warnings.push(unzipWarning(this.describe()));
+    }
+
+    return warnings;
   }
 
   async getVersions() {

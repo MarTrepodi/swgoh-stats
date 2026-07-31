@@ -209,9 +209,12 @@ describe('a real update check over a directory written by an older release', () 
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(workingDirectory, 'dataVersion.json'), 'utf8')), LEGACY_RECORD);
 
     logged = [];
-    const saved = { log: console.log, debug: console.debug };
+    const saved = { log: console.log, debug: console.debug, warn: console.warn };
     console.log = (...args) => { logged.push(args.join(' ')); };
     console.debug = () => {};
+    // This deployment has set neither USE_ITEMS nor USE_SEGMENTS, so startup warns about its
+    // memory configuration. That warning is pinned in guardrails.test.js; here it is noise.
+    console.warn = () => {};
     restoreConsole = () => Object.assign(console, saved);
 
     builder = new DataBuilder({ dataPath: workingDirectory });

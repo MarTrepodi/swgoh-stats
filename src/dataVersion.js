@@ -38,6 +38,13 @@ const FIELDS = {
 
 const CONTENT_VERSION_PREFIX = 'content:';
 
+// The name the record uses for data that came out of the zip baked into the image. It is
+// deliberately not one of the selectable source names in ./sources -- an operator cannot ask for
+// the bundle, it is only ever the cold-start fallback -- but the record has to be able to say that
+// is where the data came from, or a deployment stuck on bundled data looks exactly like one that
+// updated successfully. It is what makes the startup warning survive a restart.
+const BUNDLED_SOURCE = 'bundled';
+
 // Version strings arrive from three places -- comlink, the gamedata repository, a hash of files on
 // disk -- and only ever need to answer "is this the same one". Anything that is not a string is not
 // a version, which is how a missing field stays distinguishable from a differing one.
@@ -123,4 +130,4 @@ const markUpdated = (record, kind, { version, source }) => {
   return record;
 };
 
-module.exports = { KINDS, needsUpdate, markUpdated, contentVersion, isContentVersion, isSameVersion };
+module.exports = { KINDS, FIELDS, BUNDLED_SOURCE, needsUpdate, markUpdated, contentVersion, isContentVersion, isSameVersion };
