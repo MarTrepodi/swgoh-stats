@@ -31,26 +31,34 @@ option.
 
 Measured on the published `node:24-alpine` image, cold starting from the bundled game data and
 running a full update (game data plus all 14 localization bundles) against a live swgoh-comlink,
-in a container with a hard memory limit and no swap:
+in a container with a hard memory limit and no swap. Every figure in this table was produced by
+`scripts/memory-test.sh`; the next section gives the command that produces each row.
 
-| Setting | Peak memory | Result in a 512MB container | Measured by |
-| --- | --- | --- | --- |
-| _(neither flag set — the default)_ | over 512MB | **killed by the OOM killer** | `npm run test:memory` |
-| `USE_SEGMENTS=true` | ~719MB | **killed by the OOM killer** | host process, not the harness |
-| `USE_ITEMS=true` | ~315MB | completes, with roughly 200MB to spare | `npm run test:memory` |
+| Setting | Peak memory | Result in a 512MB container |
+| --- | --- | --- |
+| _(neither flag set — the default)_ | over 512MB | **killed by the OOM killer** |
+| `USE_SEGMENTS=true` | ~580MB | **killed by the OOM killer** |
+| `USE_ITEMS=true` | ~315MB | completes, with roughly 195MB to spare |
+
+A killed run has no peak to report — only the last reading before the kill, which is a lower bound.
+The `USE_SEGMENTS=true` figure is therefore its peak in a 1GB container, where it completes.
 
 Updating in place over an existing set of game data costs more than a cold start, because the
 current game data stays resident while the new data is fetched and built. With `USE_ITEMS=true`
-that case peaked at ~395MB, still comfortably inside 512MB. The harness below measures a cold
-start, so that last figure is the one number here it cannot yet re-derive.
+that case peaked at ~395MB, still comfortably inside 512MB. That figure predates the harness and
+is the one number in this section it cannot re-derive, because the harness measures a cold start.
+Treat it as the estimate it is.
 
 **If you run this service in a container with 512MB of memory or less, set `USE_ITEMS=true`.**
-Without it a game data update will very likely be killed part way through. With it, a cold start
-completes in a 384MB container; 320MB is not enough. Allow 512MB to leave room for updating in
-place.
+Without it a game data update will very likely be killed part way through. With it the peak barely
+moves with the ceiling: cold starts measured 313–320MB across 320MB, 384MB and 512MB containers
+alike, so 384MB is the smallest size with real headroom. A 320MB container has completed a cold
+start too, but at 98% of its limit, which is not margin worth relying on. Allow 512MB to leave room
+for updating in place.
 
 `USE_ITEMS` requires a swgoh-comlink new enough to support the `items` parameter. If your
-swgoh-comlink is older, use `USE_SEGMENTS=true` and give the container at least 1GB.
+swgoh-comlink is older, use `USE_SEGMENTS=true` and give the container at least 1GB, where a cold
+start measured ~580MB.
 
 Note that `USE_UNZIP=true` substantially increases memory usage during localization updates and
 should be avoided on memory constrained hosts.
@@ -63,19 +71,31 @@ memory limit and no swap, waits for a full cold-start update to finish, and repo
 from the container's own cgroup (`memory.peak`, a kernel high-water mark) rather than from
 `docker stats`, which misses the peak when the kill is abrupt.
 
+One command per row of the table above, in the same order:
+
 ```sh
 # The default configuration in a 512MB container. Expected to be killed by the OOM killer.
 npm run test:memory -- --client-url http://your-comlink:3000 --expect oom
 
-# The same run with USE_ITEMS. Expected to complete, and to report a peak around 315MB.
+# USE_SEGMENTS in a 512MB container. Also expected to be killed.
+npm run test:memory -- --client-url http://your-comlink:3000 --expect oom --env USE_SEGMENTS=true
+
+# USE_SEGMENTS again with room to finish, which is where its ~580MB peak comes from.
+npm run test:memory -- --client-url http://your-comlink:3000 --limit 1g --env USE_SEGMENTS=true
+
+# USE_ITEMS in a 512MB container. Expected to complete, and to report a peak around 315MB.
 npm run test:memory -- --client-url http://your-comlink:3000 --env USE_ITEMS=true
 ```
 
-Both invocations exit non-zero if the result is not the one named, so a change that reintroduces
+Each invocation exits non-zero if the result is not the one named, so a change that reintroduces
 the out-of-memory failure — or one that fixes it for the wrong reason — shows up as a failure
 rather than as a surprising number. The memory limit (`--limit`), the pass/fail budget
-(`--budget`), the data source (`--source`) and any extra configuration (`--env`) are all
-parameters. `scripts/memory-test.sh --help` lists them, along with what each exit code means.
+(`--budget`), the data source (`--source`), volumes (`--volume`) and any extra configuration
+(`--env`) are all parameters. `scripts/memory-test.sh --help` lists them, along with what each
+exit code means.
+
+Peaks move a little between runs and between machines, because Node sizes its heap against the
+cgroup limit; treat the figures as the ~10MB band they are rather than as exact numbers.
 
 It needs docker and, for the comlink source, a reachable swgoh-comlink; there is deliberately no
 address baked into the script. It also checks the data the update produced — that

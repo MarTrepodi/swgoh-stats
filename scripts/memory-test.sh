@@ -19,6 +19,12 @@
 #   * the container's OOMKilled flag decides whether a failure was the OOM killer, as opposed to a
 #     timeout or a startup error
 #
+# One caveat on the number it reports: reading the cgroup uses `docker exec`, which starts a shell
+# inside the very cgroup being measured, so each sample charges a little memory against the same
+# hard limit and is included in the high-water mark. It is a fraction of a megabyte against a
+# budget with hundreds to spare, but it is not zero -- raise --poll when measuring close to the
+# floor, where it could tip a run either way.
+#
 # Run `scripts/memory-test.sh --help` for usage, and see the "Memory usage" section of the README
 # for the figures this produces.
 
@@ -40,9 +46,11 @@ BUILD_FROM="head"    # head | working-tree
 KEEP="false"
 EXTRA_ENV=()
 ENV_FILES=()
+VOLUMES=()
 
 CONTAINER_NAME="swgoh-stats-memory-test-$$"
 LOG_FILE=""
+POLL_LOG=""
 CONTEXT_DIR=""
 
 usage() {
@@ -59,15 +67,25 @@ Options:
                        Default: the same as --limit.
   --source NAME        Which data source to measure: comlink (default), gamedata, or local.
                        comlink is today's default and is passed no extra configuration; any other
-                       name is passed to the container as DATA_SOURCE=NAME.
+                       name is passed to the container as DATA_SOURCE=NAME. A source that reads
+                       from disk also needs --volume to put that disk inside the container.
   --client-url URL     swgoh-comlink to fetch from. Defaults to $CLIENT_URL. Required for the
                        comlink source; there is deliberately no built-in address.
+  --volume SPEC        Passed through to `docker run --volume`. Repeatable. Nothing is mounted by
+                       default, so the container starts from the bundled zip and runs a full
+                       update. Use this to supply the input a local source reads, e.g.
+                       --volume /path/to/gamedata:/data:ro --env LOCAL_DATA_PATH=/data.
   --env KEY=VALUE      Extra environment for the container. Repeatable. Applied last, so it wins.
   --env-file PATH      Passed through to `docker run --env-file`. Repeatable.
   --expect pass|oom    What a successful invocation of this script looks like. Use --expect oom to
-                       assert that a configuration still reproduces the failure. Default pass.
+                       assert that a configuration still reproduces the failure. It only passes if
+                       the update had started when the kill landed; a container killed before that
+                       reports exit 5, because such a kill says nothing about the update.
+                       Default pass.
   --timeout SECONDS    How long to wait for the update to finish. Default 900.
-  --poll SECONDS       How often to sample the cgroup. Default 2.
+  --poll SECONDS       How often to sample the cgroup. Default 2. Each sample runs a shell inside
+                       the container, so it costs a little of the memory being measured; raise it
+                       when measuring close to the floor.
   --port PORT          Host port to publish for the post-update checks. Default 3223.
   --image NAME         Tag to build. Default swgoh-stats:memory-test.
   --working-tree       Build from tracked files as they are in the working tree, rather than from
@@ -83,7 +101,8 @@ Exit codes:
   2  the update completed but the peak exceeded --budget
   3  the update did not complete before --timeout
   4  the container exited or failed to start for a reason other than the OOM killer
-  5  the container came up but performed no game data update, so nothing was measured
+  5  nothing was measured: the container came up but performed no game data update, or it died
+     before the update started
 
 Examples:
   # The default configuration in a 512MB container. This is expected to be OOM-killed.
@@ -101,6 +120,7 @@ while [[ $# -gt 0 ]]; do
     --budget)       BUDGET="$2"; shift 2 ;;
     --source)       SOURCE="$2"; shift 2 ;;
     --client-url)   CLIENT_URL_OPT="$2"; shift 2 ;;
+    --volume)       VOLUMES+=("$2"); shift 2 ;;
     --env)          EXTRA_ENV+=("$2"); shift 2 ;;
     --env-file)     ENV_FILES+=("$2"); shift 2 ;;
     --expect)       EXPECT="$2"; shift 2 ;;
@@ -153,9 +173,12 @@ cleanup() {
     printf '\nContainer %s left running (--keep). Remove it with: docker rm -f %s\n' \
       "$CONTAINER_NAME" "$CONTAINER_NAME"
   else
-    docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    # -v because the Dockerfile declares VOLUME /app/statCalcData, so every run creates an
+    # anonymous volume. Without it each invocation leaves one behind.
+    docker rm -f -v "$CONTAINER_NAME" >/dev/null 2>&1 || true
   fi
   [[ -n "$CONTEXT_DIR" && -d "$CONTEXT_DIR" ]] && rm -rf "$CONTEXT_DIR"
+  [[ -n "$POLL_LOG" && -f "$POLL_LOG" ]] && rm -f "$POLL_LOG"
   return 0
 }
 trap cleanup EXIT
@@ -173,6 +196,15 @@ if ! docker info >/dev/null 2>&1; then
   printf 'The docker daemon is not reachable. Start it and try again.\n' >&2
   exit 4
 fi
+
+# curl and node run the post-update checks. Missing, they would surface as "the data the update
+# produced did not check out", which points at the service rather than at the host.
+for tool in curl node; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    printf '%s is not installed, and the post-update data checks need it.\n' "$tool" >&2
+    exit 4
+  fi
+done
 
 if [[ "$SOURCE" == "comlink" && -z "$CLIENT_URL_OPT" && ${#ENV_FILES[@]} -eq 0 ]]; then
   cat >&2 <<'EOF'
@@ -225,8 +257,12 @@ RUN_ARGS=(
   --env "PORT=$PORT"
 )
 
-# No volume is mounted: the container must start from the bundled zip and run a full update, which
-# is the memory-hungry path this harness exists to measure.
+# Nothing is mounted unless --volume says so: the container must start from the bundled zip and run
+# a full update, which is the memory-hungry path this harness exists to measure. A source that
+# reads from disk is the exception, and supplies its input this way.
+for volume in ${VOLUMES[@]+"${VOLUMES[@]}"}; do
+  RUN_ARGS+=(--volume "$volume")
+done
 
 # comlink is the source the service uses when told nothing, so measuring it means passing nothing
 # extra. Any other source is selected with DATA_SOURCE, which is how sources added later are
@@ -248,7 +284,13 @@ for pair in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
 done
 
 log_step "Running a cold start in a $(as_mb "$LIMIT_BYTES")MB container with no swap"
-docker run "${RUN_ARGS[@]}" "$IMAGE_NAME" >/dev/null
+if ! docker run "${RUN_ARGS[@]}" "$IMAGE_NAME" >/dev/null; then
+  # Without this, docker's own exit code escapes through `set -e` and none of the codes this
+  # script documents apply. A host port already in use is the usual cause.
+  printf '\nThe container could not be started; see the error above. A host port already in\n' >&2
+  printf 'use is the usual cause -- pass --port with a free one.\n' >&2
+  exit 4
+fi
 
 # Sample --------------------------------------------------------------------------------------
 # memory.peak (cgroup v2) and memory.max_usage_in_bytes (cgroup v1) are kernel high-water marks,
@@ -270,6 +312,7 @@ PEAK_BYTES=0
 PEAK_FILE=""
 OUTCOME=""
 STARTED_AT="$(date +%s)"
+POLL_LOG="$(mktemp "${TMPDIR:-/tmp}/swgoh-stats-memory-test-poll.XXXXXX")"
 
 while true; do
   reading="$(sample_cgroup || true)"
@@ -299,7 +342,12 @@ while true; do
     break
   fi
 
-  if docker logs "$CONTAINER_NAME" 2>&1 | grep -q 'Data updates complete!'; then
+  # Written to a file rather than piped into grep. `grep -q` exits the moment it matches, and a
+  # `docker logs` still writing when the pipe closes dies of SIGPIPE; under `set -o pipefail` that
+  # failure becomes the pipeline's, so a completed update would read as still running and the
+  # script would sit here until --timeout. The file has no such failure mode.
+  docker logs "$CONTAINER_NAME" > "$POLL_LOG" 2>&1 || true
+  if grep -q 'Data updates complete!' "$POLL_LOG"; then
     # One last read now that the work is done: the high-water mark includes everything.
     reading="$(sample_cgroup || true)"
     if [[ -n "$reading" ]]; then
@@ -327,7 +375,18 @@ docker logs "$CONTAINER_NAME" > "$LOG_FILE" 2>&1 || true
 
 # A container whose data was already current prints "Data updates complete!" without having
 # fetched anything. That measures nothing, and must not be mistaken for a pass.
-if [[ "$OUTCOME" == "completed" ]] && ! grep -q 'Updating game data to version' "$LOG_FILE"; then
+#
+# The same guard applies to an OOM kill, and matters more: --expect oom is the run that is supposed
+# to prove this rig detects the real fault, and "something got OOM-killed" is not that. A bad
+# --limit, a startup crash under pressure, or an unrelated regression all kill the container before
+# the update begins. dataBuilder logs "Updating game data to version" before it fetches anything,
+# so its presence is what separates "the update was killed" from "the container was killed".
+NO_UPDATE_DETAIL="the container performed no game data update, so nothing was measured"
+if [[ "$OUTCOME" == "completed" || "$OUTCOME" == "oom" ]] \
+  && ! grep -q 'Updating game data to version' "$LOG_FILE"; then
+  if [[ "$OUTCOME" == "oom" ]]; then
+    NO_UPDATE_DETAIL="the container was OOM-killed before the update started, not during it"
+  fi
   OUTCOME="no-update"
 fi
 
@@ -429,7 +488,7 @@ case "$OUTCOME" in
     EXIT_CODE=1
     ;;
   timeout)
-    VERDICT="FAIL - the update did not complete within ${TIMEOUT}s (the container is still running)"
+    VERDICT="FAIL - the update was still running after ${TIMEOUT}s and did not complete"
     EXIT_CODE=3
     ;;
   exited)
@@ -437,7 +496,7 @@ case "$OUTCOME" in
     EXIT_CODE=4
     ;;
   no-update)
-    VERDICT="FAIL - the container performed no game data update, so nothing was measured"
+    VERDICT="FAIL - $NO_UPDATE_DETAIL"
     EXIT_CODE=5
     ;;
 esac
