@@ -33,15 +33,16 @@ Measured on the published `node:24-alpine` image, cold starting from the bundled
 running a full update (game data plus all 14 localization bundles) against a live swgoh-comlink,
 in a container with a hard memory limit and no swap:
 
-| Setting | Peak memory | Result in a 512MB container |
-| --- | --- | --- |
-| _(neither flag set — the default)_ | over 512MB | **killed by the OOM killer** |
-| `USE_SEGMENTS=true` | ~719MB | **killed by the OOM killer** |
-| `USE_ITEMS=true` | ~315MB | completes, with roughly 200MB to spare |
+| Setting | Peak memory | Result in a 512MB container | Measured by |
+| --- | --- | --- | --- |
+| _(neither flag set — the default)_ | over 512MB | **killed by the OOM killer** | `npm run test:memory` |
+| `USE_SEGMENTS=true` | ~719MB | **killed by the OOM killer** | host process, not the harness |
+| `USE_ITEMS=true` | ~315MB | completes, with roughly 200MB to spare | `npm run test:memory` |
 
 Updating in place over an existing set of game data costs more than a cold start, because the
 current game data stays resident while the new data is fetched and built. With `USE_ITEMS=true`
-that case peaked at ~395MB, still comfortably inside 512MB.
+that case peaked at ~395MB, still comfortably inside 512MB. The harness below measures a cold
+start, so that last figure is the one number here it cannot yet re-derive.
 
 **If you run this service in a container with 512MB of memory or less, set `USE_ITEMS=true`.**
 Without it a game data update will very likely be killed part way through. With it, a cold start
@@ -53,6 +54,33 @@ swgoh-comlink is older, use `USE_SEGMENTS=true` and give the container at least 
 
 Note that `USE_UNZIP=true` substantially increases memory usage during localization updates and
 should be avoided on memory constrained hosts.
+
+## Re-deriving these figures
+
+The numbers above are not folklore — `scripts/memory-test.sh` produces them, and you can run it
+yourself. It builds the image from a clean tree the way CI does, starts a container with a hard
+memory limit and no swap, waits for a full cold-start update to finish, and reports the peak read
+from the container's own cgroup (`memory.peak`, a kernel high-water mark) rather than from
+`docker stats`, which misses the peak when the kill is abrupt.
+
+```sh
+# The default configuration in a 512MB container. Expected to be killed by the OOM killer.
+npm run test:memory -- --client-url http://your-comlink:3000 --expect oom
+
+# The same run with USE_ITEMS. Expected to complete, and to report a peak around 315MB.
+npm run test:memory -- --client-url http://your-comlink:3000 --env USE_ITEMS=true
+```
+
+Both invocations exit non-zero if the result is not the one named, so a change that reintroduces
+the out-of-memory failure — or one that fixes it for the wrong reason — shows up as a failure
+rather than as a surprising number. The memory limit (`--limit`), the pass/fail budget
+(`--budget`), the data source (`--source`) and any extra configuration (`--env`) are all
+parameters. `scripts/memory-test.sh --help` lists them, along with what each exit code means.
+
+It needs docker and, for the comlink source, a reachable swgoh-comlink; there is deliberately no
+address baked into the script. It also checks the data the update produced — that
+`/gameData.json` has every collection the calculator needs, and that `/api/characters` still
+answers — so a run that saves memory by fetching less than it should does not pass.
 
 # tests
 
@@ -68,6 +96,9 @@ and it runs on Node's built-in test runner, so there is nothing extra to install
 The fixture is a slice of the game data bundled in `src/statCalcData.zip` — six units and two
 languages — and is committed. Regenerate it with `node test/fixtures/generate.js` after refreshing
 the bundled zip, then re-check the stat values pinned in `test/api.test.js` against the new data.
+
+`npm test` deliberately does not cover memory, which needs docker, a real update and several
+minutes. That is `npm run test:memory`, described under [memory usage](#memory-usage).
 
 # building with docker
 docker build -t swgoh-stats .
