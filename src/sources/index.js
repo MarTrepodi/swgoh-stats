@@ -15,12 +15,13 @@
 //
 // A source can be able to supply one kind of data and not the other, and that is checked here, at
 // startup, rather than discovered part way through an update months later. Nothing in this release
-// is in that position -- `DATA_SOURCE=gamedata` runs the service end to end -- but the check stays,
-// because `local` is a recognised name this version cannot serve at all, and that is a more useful
-// error than a typo.
+// is in that position -- every one of the three names below runs the service end to end, on its own
+// or paired with either of the others -- but the check stays, because a recognised name that this
+// version cannot serve is a different, and far more useful, error than a typo.
 
 const ComlinkSource = require('./comlinkSource');
 const GamedataSource = require('./gamedataSource');
+const LocalSource = require('./localSource');
 const { KINDS } = require('../dataVersion');
 
 const DEFAULT_SOURCE = 'comlink';
@@ -32,7 +33,8 @@ const SOURCE_NAMES = ['comlink', 'gamedata', 'local'];
 
 const IMPLEMENTATIONS = {
   comlink: { source: ComlinkSource, kinds: [KINDS.GAME_DATA, KINDS.LOCALIZATION] },
-  gamedata: { source: GamedataSource, kinds: [KINDS.GAME_DATA, KINDS.LOCALIZATION] }
+  gamedata: { source: GamedataSource, kinds: [KINDS.GAME_DATA, KINDS.LOCALIZATION] },
+  local: { source: LocalSource, kinds: [KINDS.GAME_DATA, KINDS.LOCALIZATION] }
 };
 
 // How each kind of data is talked about in an error an operator has to act on: what it is called,
@@ -91,12 +93,22 @@ const createSources = (options = {}) => {
   const gameDataName = resolveSourceName(KINDS.GAME_DATA, options.gameDataSource, options.dataSource);
   const localizationName = resolveSourceName(KINDS.LOCALIZATION, options.localizationSource, options.dataSource);
 
-  const gameDataSource = new IMPLEMENTATIONS[gameDataName].source(options);
+  const both = gameDataName === localizationName;
+
+  // Which kinds each source was selected for, handed to it at construction. Most sources have no
+  // use for it -- they answer whatever they are asked -- but a source reading a directory has to
+  // know whether the language files in it are its business before it can decide that a half-written
+  // one means the game data beside it should not be adopted either.
+  const kindsFor = (isGameData) => both
+    ? [KINDS.GAME_DATA, KINDS.LOCALIZATION]
+    : [isGameData ? KINDS.GAME_DATA : KINDS.LOCALIZATION];
+
+  const gameDataSource = new IMPLEMENTATIONS[gameDataName].source({ ...options, kinds: kindsFor(true) });
   // When both kinds come from the same place they share one instance, so the common case makes
   // one client and one version check rather than two of each.
-  const localizationSource = gameDataName === localizationName
+  const localizationSource = both
     ? gameDataSource
-    : new IMPLEMENTATIONS[localizationName].source(options);
+    : new IMPLEMENTATIONS[localizationName].source({ ...options, kinds: kindsFor(false) });
 
   return { gameDataSource, localizationSource };
 };

@@ -71,6 +71,19 @@ module.exports = class DataBuilder {
     return [...new Set([this.gameDataSource, this.localizationSource])];
   }
 
+  // Each distinct source paired with the kinds of data it was actually asked to supply, so that
+  // anything a source is told about its configuration is scoped to data this deployment really
+  // takes from it.
+  _sourcesWithKinds() {
+    return this._sources().map(source => {
+      const kinds = [];
+      if (source === this.gameDataSource) kinds.push(KINDS.GAME_DATA);
+      if (source === this.localizationSource) kinds.push(KINDS.LOCALIZATION);
+
+      return [source, kinds];
+    });
+  }
+
   // The versions currently available upstream, asking each source only about the kind of data it
   // supplies.
   async _availableVersions() {
@@ -221,12 +234,18 @@ module.exports = class DataBuilder {
   _warnAboutConfiguration() {
     for (const warning of this.languages.warnings()) console.warn(warning);
 
-    for (const source of this._sources()) {
-      const kinds = [];
-      if (source === this.gameDataSource) kinds.push(KINDS.GAME_DATA);
-      if (source === this.localizationSource) kinds.push(KINDS.LOCALIZATION);
-
+    for (const [source, kinds] of this._sourcesWithKinds()) {
       for (const warning of source.warnings(kinds)) console.warn(warning);
+    }
+  }
+
+  // Whatever a source needs in order to work at all, checked before anything is read or served.
+  // Only a source with input of its own has anything to say here, and what it says is fatal --
+  // see the reasoning on `validate` in ./sources/dataSource. A source over the network has nothing
+  // to check, so for every deployment that existed before this release this is a no-op.
+  async _validateSources() {
+    for (const [source, kinds] of this._sourcesWithKinds()) {
+      await source.validate(kinds);
     }
   }
 
@@ -263,6 +282,11 @@ module.exports = class DataBuilder {
     // Before anything is read or fetched, so that a configuration heading for an out-of-memory
     // kill has said so even if this startup goes on to fail for some other reason.
     this._warnAboutConfiguration();
+
+    // And before the data directory is even created, so that input this service cannot serve stops
+    // it here rather than being discovered as an update failure against a service that has already
+    // fallen back to the bundle and started answering /api from it.
+    await this._validateSources();
 
     try {
       // create the data directory if it doesn't exist
@@ -356,6 +380,17 @@ module.exports = class DataBuilder {
       }
     }, self.updateInterval * 60 * 1000);
     //                 min  sec   msec
+  }
+
+  // Stops the update poller started by `listenForUpdates`. The service itself never calls this --
+  // it polls until the process ends -- but a poller with no way to stop is one that nothing outside
+  // a running container can start, which includes the test suite that now boots the real service
+  // over a directory of files.
+  stopListening() {
+    if (!this._updaterInterval) return;
+
+    clearInterval(this._updaterInterval);
+    this._updaterInterval = undefined;
   }
 
   async listenForUpdates(callback) {

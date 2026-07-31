@@ -560,9 +560,8 @@ describe('selecting the gamedata repository', () => {
     assert.equal(localizationSource.name, 'gamedata');
   });
 
-  it('still refuses a name it does not recognise, and one it has not implemented', () => {
+  it('still refuses a name it does not recognise', () => {
     assert.throws(() => createSources({ dataSource: 'gitdata' }), /Unknown game data source/);
-    assert.throws(() => createSources({ dataSource: 'local' }), /not available yet/);
   });
 
   it('points at the published repository when GAMEDATA_URL says nothing', () => {

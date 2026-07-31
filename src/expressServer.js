@@ -21,6 +21,7 @@ const dataBuilder = new DataBuilder({
   useItems: process.env.USE_ITEMS,
   useUnzip: process.env.USE_UNZIP,
   gamedataUrl: process.env.GAMEDATA_URL,
+  localDataPath: process.env.LOCAL_DATA_PATH,
   languages: process.env.LANGUAGES,
   defaultLanguage: process.env.DEFAULT_LANGUAGE
 });
@@ -447,6 +448,8 @@ module.exports.initCalc = async () => {
     throw(error);
   }
 };
+
+module.exports.stopListening = () => dataBuilder.stopListening();
 
 module.exports.listenForUpdates = async () => {
   try {

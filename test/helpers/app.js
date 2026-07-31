@@ -1,13 +1,26 @@
-// Boots the real service over a fixture data directory and returns an HTTP client bound to it.
+// Boots the real service over a fixture directory and returns an HTTP client bound to it.
 //
-// There is deliberately no injection point in the production code: `src/expressServer` reads
-// DATA_PATH from the environment when it is required, exactly as it does in production, so the
-// only thing this helper does is set that variable before the require and listen on an ephemeral
-// port. Nothing here reaches swgoh-comlink or the network -- `initCalc()` reads the fixture from
-// disk, and `listenForUpdates()` (the only thing that talks to comlink) is never called.
+// The service is fed the way an operator feeds it: `LOCAL_DATA_PATH` points at a directory of files
+// and `DATA_SOURCE=local` tells the service to run from it. That is a shipped feature rather than a
+// test affordance, which is the whole reason this suite needs no mocking, no network and no
+// swgoh-comlink -- the local-file source *is* the injection point, so there is no test-only branch
+// anywhere in the production code and nothing here reaches past `process.env`.
+//
+// Two directories are in play and they are deliberately not the same one:
+//
+//   LOCAL_DATA_PATH  the committed fixture. Input, read and never written to.
+//   DATA_PATH        a throwaway directory. The service's own working copy, and where everything
+//                    it produces goes.
+//
+// So a run looks like a real cold start: `initCalc()` finds an empty working directory and unpacks
+// the bundled zip into it, then `listenForUpdates()` notices the fixture is a different version and
+// adopts it. The data /api answers from is therefore provably the fixture's and not the bundle's --
+// they hold different units -- which is what makes these tests a check on the local-file source
+// rather than on the zip baked into the image.
 
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const http = require('http');
 const { once } = require('events');
 
@@ -37,19 +50,35 @@ const snapshotDirectory = (directory) => {
   return snapshot;
 };
 
-// `environment` holds any other variables the deployment under test has set -- LANGUAGES, say.
-// They go into the real process environment before the require, because that is where the service
-// reads them from; a test file gets one configuration, since requiring the app twice in one process
-// returns the same module.
+// A writable copy of a fixture, for the tests that need the input to change under a running service.
+// The committed fixture itself must never be written to -- that is one of the things being asserted.
+const copyOfFixture = (fixtureName) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'swgoh-stats-input-'));
+  fs.cpSync(path.join(FIXTURE_ROOT, fixtureName), directory, { recursive: true });
+
+  return directory;
+};
+
+// `environment` holds any other variables the deployment under test has set -- LANGUAGES, say, or a
+// LOCAL_DATA_PATH of its own where the input has to be mutable. They go into the real process
+// environment before the require, because that is where the service reads them from; a test file
+// gets one configuration, since requiring the app twice in one process returns the same module.
 const startFixtureServer = async (fixtureName, environment = {}) => {
-  const dataPath = path.join(FIXTURE_ROOT, fixtureName);
-  process.env.DATA_PATH = dataPath;
+  const workingDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'swgoh-stats-working-'));
+
+  process.env.DATA_PATH = workingDirectory;
+  process.env.DATA_SOURCE = 'local';
+  process.env.LOCAL_DATA_PATH = path.join(FIXTURE_ROOT, fixtureName);
   Object.assign(process.env, environment);
+
+  const localDataPath = process.env.LOCAL_DATA_PATH;
 
   const restoreConsole = muteConsole();
   const app = require('../../src/expressServer');
 
   await app.initCalc();
+  // The update that actually adopts the input directory, and the poller that will notice it change.
+  await app.listenForUpdates();
 
   const server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -80,12 +109,14 @@ const startFixtureServer = async (fixtureName, environment = {}) => {
   });
 
   const close = async () => {
+    app.stopListening();
     server.close();
     await once(server, 'close');
     restoreConsole();
+    fs.rmSync(workingDirectory, { recursive: true, force: true });
   };
 
-  return { dataPath, request, get: request, post, close };
+  return { dataPath: workingDirectory, localDataPath, request, get: request, post, close };
 };
 
-module.exports = { startFixtureServer, snapshotDirectory };
+module.exports = { startFixtureServer, snapshotDirectory, copyOfFixture, FIXTURE_ROOT };

@@ -10,10 +10,11 @@ For further help using this tool see the [wiki](https://github.com/swgoh-utils/s
 - ACCESS_KEY - the access key to use for signing messages to the swgoh-comlink service. Defaults to "" which disables HMAC signing.
 - SECRET_KEY - the secret key to use for signing messages to the swgoh-comlink service. Defaults to "" which disables HMAC signing.
 - CLIENT_URL - the url of the swgoh-comlink service to use for building the game data
-- DATA_SOURCE - where the service gets its data. Accepts `comlink`, `gamedata` or `local`, and defaults to `comlink`, which is where it has always got it. Sets the default for both `GAME_DATA_SOURCE` and `LOCALIZATION_SOURCE`, so for the common case of moving everything at once this is the only variable to set — `DATA_SOURCE=gamedata` runs the service with no swgoh-comlink configured at all. An unrecognised value stops the service at startup rather than letting it half-start, as does `local`, which is a recognised name that is not implemented yet.
+- DATA_SOURCE - where the service gets its data. Accepts `comlink`, `gamedata` or `local`, and defaults to `comlink`, which is where it has always got it. Sets the default for both `GAME_DATA_SOURCE` and `LOCALIZATION_SOURCE`, so for the common case of moving everything at once this is the only variable to set — `DATA_SOURCE=gamedata` runs the service with no swgoh-comlink configured at all, and `DATA_SOURCE=local` runs it with no network access at all. An unrecognised value stops the service at startup rather than letting it half-start.
 - GAME_DATA_SOURCE - where game data specifically comes from. Same values as `DATA_SOURCE`, and defaults to it. Set this only if game data should come from somewhere other than localization. See [the gamedata repository](#the-gamedata-repository).
 - LOCALIZATION_SOURCE - where localization specifically comes from. Same values as `DATA_SOURCE`, and defaults to it. Game data and localization have independent versions and can be sourced independently, so a local swgoh-comlink can be paired with community-published localization or the reverse.
 - GAMEDATA_URL - the base url the `gamedata` source reads files from. Defaults to `https://raw.githubusercontent.com/swgoh-utils/gamedata/main`, which is the published repository. Point it at a mirror, a fork, or a pinned branch of the same layout if you cannot reach raw.githubusercontent.com or want to control when data moves.
+- LOCAL_DATA_PATH - the directory the `local` source reads its data from. Required when `local` is selected for either kind of data, and has no default. It is **read and never written to**, and it must not be `DATA_PATH` — the service refuses to start if the two are the same directory. See [local files](#local-files).
 - LANGUAGES - the languages to fetch, comma separated and matched case-insensitively, e.g. `eng_us,ger_de`. Defaults to unset, which fetches every language the source offers — all fourteen, exactly as it always has. Narrowing this reduces what is downloaded on every localization update, not just what is written. See [languages](#languages).
 - DEFAULT_LANGUAGE - the language `/api` answers with when a request names none, or names one this deployment did not fetch. Defaults to `eng_us`. Always fetched regardless of `LANGUAGES`.
 - DATA_PATH - used to set the directory where game data assets are stored. When run as a docker container, this should be defined as a volume with an absolute path on the local host, such as `-v $(pwd)/statCalcData:/app/statCalcData`.  The default value is the `statCalcData` directory in the current working directory, which in docker is `/app`.
@@ -118,6 +119,97 @@ hard-coded name is a liability; a rename is now a no-op here. The *language list
 too, so a language added upstream is fetched without this service being changed. The one file that
 is deliberately never fetched is `Loc_Key_Mapping`, which is a client-UI alias table containing no
 stat name keys at all — reading it could only ever produce an empty result.
+
+# Local files
+
+Point the service at a directory and it runs from what is in it, fetching nothing of its own:
+
+```sh
+DATA_SOURCE=local
+LOCAL_DATA_PATH=/data/swgoh
+```
+
+With both kinds of data set to `local` the service makes **no outbound call of any kind** — nothing
+to swgoh-comlink, nothing to GitHub, and no name lookups. That is not a mode you switch on, it is
+simply what a deployment that fetches nothing does: no client is built for a source nobody selected,
+so there is nothing to fail and nothing warned about being absent. `CLIENT_URL` and the access keys
+are not needed and are not read.
+
+One configuration, four uses:
+
+- **Air-gapped operation.** No egress, and nothing in the log about the services it is not talking to.
+- **A sidecar feed.** Another process owns fetching, writes files into the directory, and the service
+  picks them up on the ordinary update interval.
+- **Development and test fixtures.** Run the real service against a committed directory with nothing
+  to stand up. This service's own test suite does exactly that.
+- **Disaster recovery.** Pin to a known-good snapshot when upstream publishes something broken,
+  without rolling back the image.
+
+`LOCAL_DATA_PATH` is **input**. It is read and never written to, so a snapshot you pinned is still
+the snapshot you pinned however long the service runs against it. `DATA_PATH` remains the service's
+own working directory and is where everything it produces goes — mount it read-write as usual. The
+two must be different directories, and the service refuses to start if they are not, because a
+source that overwrote its own input would quietly destroy the thing a pin exists to preserve.
+
+## What the directory holds
+
+The layout is the one this service writes into `DATA_PATH`, so the simplest way to produce one is to
+take a copy of a working deployment's data directory:
+
+```
+gameData.json      required — game data in built form, as this service writes it
+eng_us.json        one per language, mapping stat id to localized stat name
+ger_de.json
+dataVersion.json   optional — see below
+```
+
+Anything else in the directory is ignored. Files are recognised by their names: `<language>.json` for
+a name shaped like a locale token, so a language added later needs no configuration. `LANGUAGES`
+works here as it does everywhere else — a narrowed deployment reads only the files it wants.
+
+(A directory obtained by cloning [`swgoh-utils/gamedata`](#the-gamedata-repository) is a different
+shape — brotli-compressed localization and a `{version, data}`-wrapped game data file — and is not
+accepted by this release.)
+
+## How a change is noticed
+
+Change detection is polling, on `UPDATE_INTERVAL`, exactly like every other source: the version file
+plus each file's size and modification time. There is deliberately no filesystem watching, which is
+unreliable across container volume mounts — which is precisely where this runs.
+
+A directory has no version of its own to publish, so the service derives one from what it finds:
+`dataVersion.json`'s version strings if the directory carries them, together with the identity of the
+files themselves. Both halves count. A snapshot with no version file at all is still identified, so
+an unchanged one is not re-read and a changed one is; and a sidecar that rewrites the data without
+bumping `dataVersion.json` has still published new data, so that is noticed too. Game data and
+localization are identified separately, so new game data does not send unchanged language files
+around the update path again.
+
+Size and modification time stand in for the bytes. A snapshot swapped for another of exactly the same
+size with the modification time preserved is the one case this misses — which is a good reason to
+write a `dataVersion.json` alongside a snapshot you produce yourself.
+
+## Half-written files, and what is checked
+
+A sidecar caught mid-copy is the normal case here, not an exotic one, so the whole directory is
+treated as a single candidate: everything is read and checked before any of it is adopted. A file
+that will not parse, or that is not shaped like the thing it claims to be, discards the **whole**
+candidate — including the game data sitting complete beside it — leaves the data already in use
+exactly as it was, and is retried on the next interval. A partial copy can cost you an interval's
+freshness; it cannot corrupt what you are serving.
+
+Validation is always on and there is no strictness setting, because a setting there would mostly
+serve to let you switch off the thing protecting you. What differs is only the consequence:
+
+- **At startup, unusable input is fatal.** The service says which file and stops, rather than falling
+  back to the bundled data and answering `/api` from it while you believe you are serving your
+  snapshot.
+- **After startup, it is survivable.** The update is abandoned, the reason is logged, what is already
+  in use keeps being served, and the next check tries again.
+
+The checks are the same ones the [gamedata repository](#the-gamedata-repository) payload gets: game
+data must have all six sections, none of them empty, with every unit's mastery table resolving, and
+each language file must be a map of stat id to name.
 
 # Languages
 
@@ -352,6 +444,13 @@ None of these fire on a well-configured deployment. Each is scoped to the data i
 affects — a comlink supplying only localization is never told about `USE_ITEMS` — so a warning in
 your log is a warning worth acting on.
 
+[Local files](#local-files) are the one source that can stop the service instead of warning it.
+`LOCAL_DATA_PATH` unset or naming something unreadable, `LOCAL_DATA_PATH` and `DATA_PATH` naming the
+same directory, or a file in the input directory that cannot be used — each of those is a
+configuration you are standing next to, will not fix itself, and would otherwise be discovered as
+`/api` quietly answering from the bundled data instead. The same problems arising later, once the
+service is running and serving, are logged and retried rather than fatal.
+
 # tests
 
 ```sh
@@ -359,11 +458,18 @@ npm install
 npm test
 ```
 
-The suite boots the real Express app with `DATA_PATH` pointed at `test/fixtures/statCalcData` and
-asserts what `/api` returns over HTTP. It needs no network access and no swgoh-comlink instance,
-and it runs on Node's built-in test runner, so there is nothing extra to install. The service reads
-its configuration when it is required, so a test file that needs different environment variables —
-a narrowed `LANGUAGES`, say — boots its own copy in its own file.
+The suite boots the real Express app with `LOCAL_DATA_PATH` pointed at `test/fixtures/statCalcData`
+and asserts what `/api` returns over HTTP. That is [the local-file source](#local-files) doing its
+ordinary job, not a test harness: the feature and the test seam are the same mechanism, which is why
+the suite needs no mocking, no network and no swgoh-comlink instance, and why there is no test-only
+branch anywhere in the production code. It runs on Node's built-in test runner, so there is nothing
+extra to install. The service reads its configuration when it is required, so a test file that needs
+different environment variables — a narrowed `LANGUAGES`, say — boots its own copy in its own file.
+
+One test cuts every route out of the process — `http`, `https`, `net`, `dns`, `fetch` — and then runs
+a full cold start and update from local files, so "makes no outbound calls" is asserted by taking the
+outbound calls away rather than by inspection. Another changes the fixture directory under a running
+service and waits for `/api` to answer differently, which is the sidecar story end to end.
 
 The fixture is a slice of the game data bundled in `src/statCalcData.zip` — six units and two
 languages — and is committed. Regenerate it with `node test/fixtures/generate.js` after refreshing
@@ -399,6 +505,26 @@ NODE_ENV=production
 PORT=3223
 CLIENT_URL=http://swgoh-comlink:3000
 ```
+
+An air-gapped deployment, running from files on disk and reaching nothing:
+
+```
+NODE_ENV=production
+PORT=3223
+DATA_SOURCE=local
+LOCAL_DATA_PATH=/input
+DATA_PATH=/app/statCalcData
+```
+
+```sh
+docker run --rm -it -p 3223:3223 --env-file .env \
+  -v $(pwd)/snapshot:/input:ro \
+  -v $(pwd)/statCalcData:/app/statCalcData \
+  swgoh-stats
+```
+
+The input volume is mounted read-only because the service never writes to it, and mounting it that
+way means nothing else can either.
 
 # example script for updating from github docker repository
 

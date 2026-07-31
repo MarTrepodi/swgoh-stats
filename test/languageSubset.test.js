@@ -1,10 +1,12 @@
 // Pins what /api does for a deployment that has narrowed its languages.
 //
-// This deployment serves German and nothing else, over the same fixture the rest of the suite uses
-// -- which still has eng_us.json sitting on disk from before the operator narrowed. That is the
-// case worth pinning: narrowing is not a refetch, so the file is still there, and the only thing
-// stopping /api from serving it is the configuration. If that stops working, an operator who
-// narrowed their languages would keep serving one they thought they had dropped.
+// This deployment serves German and nothing else, over the same fixture the rest of the suite uses.
+// The narrowed update writes only ger_de.json, but the cold start unpacked the bundled zip into the
+// working directory first, so eng_us.json is sitting there untouched -- which is exactly the case
+// worth pinning. Narrowing is not a refetch and does not delete anything, so the file is still
+// there, and the only thing stopping /api from serving it is the configuration. If that stops
+// working, an operator who narrowed their languages would keep serving one they thought they had
+// dropped.
 //
 // The service reads LANGUAGES and DEFAULT_LANGUAGE when it is required, so a configuration is a
 // file. The all-languages case -- everything an existing deployment sees -- is api.test.js.

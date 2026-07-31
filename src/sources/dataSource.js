@@ -68,6 +68,19 @@ module.exports = class DataSource {
   // of an update, which the spec puts out of scope for removal.
   async prepareUpdate() {}
 
+  // Run once at startup, before anything is read or served, and expected to throw if this source
+  // cannot work at all. `kinds` names which kinds of data it was actually asked to supply, from
+  // ../dataVersion's KINDS, so nothing is checked that this deployment does not use.
+  //
+  // Only a source with input of its own has anything to do here. A source over the network is
+  // reachable or it is not, and that is a condition of the moment rather than of the configuration:
+  // refusing to start because a host was down would turn every blip into an outage, when the
+  // established answer is to keep serving what is on disk and retry. A source reading a directory
+  // is the opposite case -- the directory is either usable or it is a configuration mistake, it will
+  // not become usable by itself, and an operator is standing right there at startup. So unusable
+  // input stops the service here and is merely logged from here on.
+  async validate(kinds = []) {}
+
   // Anything about this source's configuration an operator should be told at startup, as ready-to
   // -log strings. `kinds` names which kinds of data this source was actually asked to supply, from
   // ../dataVersion's KINDS, so a setting is only warned about when it affects data this deployment

@@ -34,6 +34,12 @@ const LANGUAGE_TOKEN = /^[a-z]{2,8}_[a-z0-9]{2,8}$/;
 
 const normalize = (value) => String(value).trim().toLowerCase();
 
+// Whether a name is shaped like a language name. Exported because a directory of files has nothing
+// but the file names to go on when deciding which of them are languages, and that decision has to
+// be the same one made about a configured name -- otherwise a locale this service would happily
+// fetch is one it would not recognise sitting on disk.
+const isLanguageName = (value) => LANGUAGE_TOKEN.test(normalize(value));
+
 const validate = (variable, value) => {
   if (!LANGUAGE_TOKEN.test(value)) {
     throw new Error(
@@ -115,4 +121,4 @@ class LanguageSelection {
   }
 }
 
-module.exports = { LanguageSelection, DEFAULT_LANGUAGE };
+module.exports = { LanguageSelection, DEFAULT_LANGUAGE, isLanguageName };

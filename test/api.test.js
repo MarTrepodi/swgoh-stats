@@ -7,6 +7,11 @@
 //
 // The numbers below were computed by this service from test/fixtures/statCalcData, which is a slice
 // of the bundled game data (version 0.38.1). They are genuine stat calculations, not invented.
+//
+// The fixture reaches the service the way an operator's own directory of files does, through
+// LOCAL_DATA_PATH -- see helpers/app. So these assertions also pin that the local-file source
+// serves the data it was pointed at: the fixture holds six units and the bundled zip the service
+// cold-starts from holds hundreds, so a unit list of six is only reachable one way.
 
 const { after, before, describe, it } = require('node:test');
 const assert = require('node:assert/strict');
@@ -14,11 +19,11 @@ const assert = require('node:assert/strict');
 const { startFixtureServer, snapshotDirectory } = require('./helpers/app');
 
 let service;
-let fixtureBefore;
+let inputBefore;
 
 before(async () => {
   service = await startFixtureServer('statCalcData');
-  fixtureBefore = snapshotDirectory(service.dataPath);
+  inputBefore = snapshotDirectory(service.localDataPath);
 });
 
 after(async () => {
@@ -391,7 +396,19 @@ describe('the data directory', () => {
     assert.deepEqual(response.json().languages, ['eng_us', 'ger_de']);
   });
 
-  it('is not modified by serving requests', () => {
-    assert.deepEqual(snapshotDirectory(service.dataPath), fixtureBefore);
+  it('records that the data came from local files', async () => {
+    const record = (await service.get('/dataVersion.json')).json();
+
+    assert.equal(record.gameSource, 'local');
+    assert.equal(record.languageSource, 'local');
+  });
+});
+
+// The promise LOCAL_DATA_PATH makes, and the reason it is a variable of its own rather than DATA_PATH
+// doing double duty: a pinned snapshot that the service can write to is not pinned. Nothing this
+// service does -- starting up, updating, or answering requests -- may touch the input directory.
+describe('the input directory', () => {
+  it('is not modified by starting up, updating, or serving requests', () => {
+    assert.deepEqual(snapshotDirectory(service.localDataPath), inputBefore);
   });
 });
