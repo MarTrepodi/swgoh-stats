@@ -204,13 +204,27 @@ describe('a configuration that changed since the last update', () => {
   });
 });
 
-// The saving is only real if it is on the wire. comlink serves one language when the locale is
-// appended to the bundle id, and that -- not a filter over an already-downloaded bundle -- is what
-// a narrowed deployment has to do. The stub stands in for the comlink client exactly as the stub
-// source in dataVersion.test.js stands in for a source: a plain instance field, replaced after
-// construction, with nothing in production code aware a test exists.
-describe('what a narrowed deployment downloads from swgoh-comlink', () => {
+// The saving is only real if it is on the wire, and the memory saving is only real if the whole
+// bundle is never asked for. comlink serves one language when the locale is appended to the bundle
+// id, and one request per locale -- narrowed or not -- is what keeps fourteen languages' worth of
+// compressed bytes from being resident at once. The stub stands in for the comlink client exactly
+// as the stub source in dataVersion.test.js stands in for a source: a plain instance field,
+// replaced after construction, with nothing in production code aware a test exists.
+describe('what a deployment downloads from swgoh-comlink', () => {
+  // What this stand-in comlink actually serves, deliberately fewer than the fourteen locales the
+  // source knows about: a locale that is asked for and does not exist has to cost that language
+  // and nothing else.
   const LOCALES = ['ENG_US', 'GER_DE', 'KOR_KR'];
+
+  // The locale tokens verified live against a running comlink, which is what the source asks for
+  // when LANGUAGES names nothing. Spelled out here rather than imported so that quietly dropping
+  // one is a failing test rather than a test that agrees with the change.
+  const KNOWN_LOCALES = [
+    'ENG_US', 'CHS_CN', 'CHT_CN', 'FRE_FR', 'GER_DE', 'IND_ID', 'ITA_IT',
+    'JPN_JP', 'KOR_KR', 'POR_BR', 'RUS_RU', 'SPA_XM', 'THA_TH', 'TUR_TR'
+  ];
+
+  const idFor = (locale) => `${LOCALIZATION_VERSION}:${locale}`;
 
   // A response shaped like comlink's own: a base64 zip, carrying Loc_Key_Mapping.txt alongside
   // whichever locales the id asked for -- the mapping file is in a single-locale response too.
@@ -226,14 +240,23 @@ describe('what a narrowed deployment downloads from swgoh-comlink', () => {
     return { localizationBundle: await zip.generateAsync({ type: 'base64' }) };
   };
 
-  const comlink = ({ languages, failing = [] } = {}) => {
+  // `perLocale: false` is an swgoh-comlink old enough to predate the locale suffix: it reads the
+  // whole id, finds no such bundle, and refuses every one of them while the bare id still works.
+  // `broken: true` is a comlink that will not serve localization at all.
+  const comlink = ({ languages, perLocale = true, broken = false } = {}) => {
     const source = new ComlinkSource({ languageSelection: new LanguageSelection({ languages: languages }) });
     const requested = [];
 
     source.clientStub = {
       getLocalizationBundle: async (bundleId) => {
         requested.push(bundleId);
-        if (failing.some(locale => bundleId.endsWith(`:${locale}`))) throw new Error(`${bundleId} is not a valid id`);
+        const [, locale] = bundleId.split(':');
+
+        if (broken) throw new Error(`${bundleId} is not a valid id`);
+        if (locale && (!perLocale || !LOCALES.includes(locale))) {
+          throw new Error(`${bundleId} is not a valid id`);
+        }
+
         return bundleFor(bundleId);
       }
     };
@@ -249,11 +272,43 @@ describe('what a narrowed deployment downloads from swgoh-comlink', () => {
     return produced;
   };
 
-  it('asks for the whole bundle in one request when every language is wanted', async () => {
+  // Warnings are the expected output of several of these -- a locale that does not exist, a
+  // comlink that will not subset -- so they are captured rather than printed.
+  const capturingWarnings = async (run) => {
+    const warned = [];
+    const saved = console.warn;
+    console.warn = (...args) => { warned.push(args.join(' ')); };
+
+    try {
+      return { result: await run(), warned: warned };
+    } finally {
+      console.warn = saved;
+    }
+  };
+
+  // The one that carries the memory saving. Unset is the default deployment, so a bundle fetched
+  // "only when nothing was narrowed" would leave the 300 MB peak exactly where it was for almost
+  // everybody. There is no id here that asks for every language at once.
+  it('asks for one locale at a time even when every language is wanted', async () => {
     const { source, requested } = comlink();
 
-    assert.deepEqual(await collect(source), ['eng_us', 'ger_de', 'kor_kr']);
-    assert.deepEqual(requested, [LOCALIZATION_VERSION]);
+    const { result } = await capturingWarnings(() => collect(source));
+
+    assert.deepEqual(result, ['eng_us', 'ger_de', 'kor_kr']);
+    assert.deepEqual([...requested].sort(), KNOWN_LOCALES.map(idFor).sort());
+    assert.ok(!requested.includes(LOCALIZATION_VERSION), 'the whole bundle was downloaded anyway');
+  });
+
+  // The locale list is carried in the code because nothing publishes one worth reading, so it can
+  // go out of date. Doing so has to cost that locale and not the update.
+  it('skips a locale this comlink does not serve rather than failing the update', async () => {
+    const { source } = comlink();
+
+    const { result, warned } = await capturingWarnings(() => collect(source));
+
+    assert.deepEqual(result, ['eng_us', 'ger_de', 'kor_kr']);
+    assert.equal(warned.length, KNOWN_LOCALES.length - LOCALES.length, warned.join('\n'));
+    assert.ok(warned.some(warning => /tur_tr/.test(warning)), warned.join('\n'));
   });
 
   // The fetch is per language and the id carries the locale: 2.08 MiB apiece against 32.13 MiB for
@@ -263,7 +318,7 @@ describe('what a narrowed deployment downloads from swgoh-comlink', () => {
     const { source, requested } = comlink({ languages: 'ger_de' });
 
     assert.deepEqual(await collect(source), ['eng_us', 'ger_de']);
-    assert.deepEqual(requested, [`${LOCALIZATION_VERSION}:ENG_US`, `${LOCALIZATION_VERSION}:GER_DE`]);
+    assert.deepEqual(requested, [idFor('ENG_US'), idFor('GER_DE')]);
     assert.ok(!requested.includes(LOCALIZATION_VERSION), 'the whole bundle was downloaded anyway');
   });
 
@@ -277,33 +332,50 @@ describe('what a narrowed deployment downloads from swgoh-comlink', () => {
   // wrong in both directions. Attempting the fetch is the check -- so one bad name costs that
   // language and nothing else.
   it('keeps the languages that worked when one of them does not exist', async () => {
-    const { source } = comlink({ languages: 'ger_de,zzz_zz', failing: ['ZZZ_ZZ'] });
-    const warned = [];
-    const saved = console.warn;
-    console.warn = (...args) => { warned.push(args.join(' ')); };
+    const { source } = comlink({ languages: 'ger_de,zzz_zz' });
 
-    try {
-      assert.deepEqual(await collect(source), ['eng_us', 'ger_de']);
-    } finally {
-      console.warn = saved;
-    }
+    const { result, warned } = await capturingWarnings(() => collect(source));
 
+    assert.deepEqual(result, ['eng_us', 'ger_de']);
     assert.equal(warned.length, 1, warned.join('\n'));
     assert.match(warned[0], /zzz_zz/);
   });
 
-  // Every language failing is not a bad language, it is a bad comlink, and an update that quietly
-  // produced no localization at all would take every stat name on the service with it.
-  it('fails the update when no language could be fetched at all', async () => {
-    const { source } = comlink({ languages: 'ger_de', failing: ['ENG_US', 'GER_DE'] });
-    const saved = console.warn;
-    console.warn = () => {};
+  // Hard constraint: an existing deployment must not be broken by this service having got
+  // cleverer. An swgoh-comlink that predates the locale suffix refuses every id carrying one, and
+  // the single request this service has always made still works.
+  it('falls back to the whole bundle against a comlink that will not subset', async () => {
+    const { source, requested } = comlink({ languages: 'ger_de', perLocale: false });
 
-    try {
-      await assert.rejects(() => collect(source), /not a valid id/);
-    } finally {
-      console.warn = saved;
-    }
+    const { result, warned } = await capturingWarnings(() => collect(source));
+
+    assert.deepEqual(result, ['eng_us', 'ger_de']);
+    assert.deepEqual(requested, [idFor('ENG_US'), idFor('GER_DE'), LOCALIZATION_VERSION]);
+    assert.equal(warned.length, 1, warned.join('\n'));
+    assert.match(warned[0], /whole bundle/);
+  });
+
+  // Once, not once per update: fourteen requests already known to be refused are fourteen requests
+  // worth nothing, and a warning repeated every polling interval buries the ones that are new.
+  it('stops asking per locale, and stops saying so, once it knows', async () => {
+    const { source, requested } = comlink({ perLocale: false });
+
+    await capturingWarnings(() => collect(source));
+    requested.length = 0;
+
+    const { result, warned } = await capturingWarnings(() => collect(source));
+
+    assert.deepEqual(result, ['eng_us', 'ger_de', 'kor_kr']);
+    assert.deepEqual(requested, [LOCALIZATION_VERSION]);
+    assert.deepEqual(warned, []);
+  });
+
+  // A comlink that serves no localization at all is not an old comlink, and an update that quietly
+  // produced nothing would take every stat name on the service with it.
+  it('fails the update when the fallback cannot be fetched either', async () => {
+    const { source } = comlink({ languages: 'ger_de', broken: true });
+
+    await capturingWarnings(() => assert.rejects(() => collect(source), /not a valid id/));
   });
 });
 

@@ -81,6 +81,20 @@ const toLanguageName = (fileName) => `${fileName.replace(/(Loc_)|(.txt)/gi,'').t
 // and an unknown one raises rather than quietly returning all fourteen.
 const localizationBundleId = (versionString, language) => `${versionString}:${language.toUpperCase()}`;
 
+// Fetching per locale means naming the locales, which the single bundle used to do implicitly.
+// Nothing publishes a list worth reading -- comlink's own error message advertises seventeen,
+// omitting four of these that demonstrably work and inventing seven it does not serve -- so the
+// set that was verified live against a running instance is carried here instead.
+//
+// This list being wrong costs only the languages it is wrong about: a locale comlink rejects is
+// logged and skipped, so a game that adds or renames one degrades to a warning rather than a
+// failed update. It is only consulted when LANGUAGES is unset; an operator who names languages
+// gets exactly those asked for, including ones this list has never heard of.
+const KNOWN_LOCALES = [
+  'eng_us', 'chs_cn', 'cht_cn', 'fre_fr', 'ger_de', 'ind_id', 'ita_it',
+  'jpn_jp', 'kor_kr', 'por_br', 'rus_ru', 'spa_xm', 'tha_th', 'tur_tr'
+];
+
 module.exports = class ComlinkSource extends DataSource {
   constructor(options = {}) {
     super('comlink');
@@ -92,6 +106,11 @@ module.exports = class ComlinkSource extends DataSource {
     // Defaults to every language, so a source constructed on its own fetches what this service has
     // always fetched.
     this.languages = options.languageSelection || new LanguageSelection();
+    // Set the first time this comlink refuses a locale-suffixed bundle id for every locale asked
+    // for, which is what an instance older than the suffix looks like. From then on localization
+    // is fetched as one bundle, the way it always was, without re-attempting fourteen requests
+    // that are already known to fail.
+    this.perLocaleUnsupported = false;
 
     this.clientStub = new ComlinkStub({
       url: this.url,
@@ -192,39 +211,67 @@ module.exports = class ComlinkSource extends DataSource {
     return buildData(gameData);
   }
 
-  // comlink serves the whole localization bundle in one response and cannot stream it, so the
-  // bundle is resident while its languages are decoded. Only one decoded language is live at a
-  // time, which is what the interface guarantees.
+  // One request per language, always -- narrowed or not.
   //
-  // Where the bundle can be made smaller is on the wire. A deployment that wants every language
-  // asks for the bundle exactly as this service always has, in one request. A deployment that has
-  // narrowed its languages asks for one at a time by locale id, so the saving is in what gets
-  // downloaded rather than in what gets thrown away afterwards -- fourteen single-locale calls take
-  // about as long in total as one bare call, and each one is a fifteenth of the size.
+  // comlink cannot stream, so a response is fully resident before anything is decoded out of it.
+  // Asking for the whole bundle therefore means holding all fourteen languages' compressed bytes
+  // at once no matter how carefully they are decoded afterwards. So this asks for one locale at a
+  // time whatever LANGUAGES says, and the whole-bundle peak is gone from the default deployment
+  // rather than only from a narrowed one: through scripts/memory-test.sh, all fourteen languages
+  // either way in a 512MB container, the localization phase peaked at 288-336 MB fetching the
+  // bundle against 145-147 MB fetching per locale. It costs the requests -- 12-13s of localization
+  // became 10-20s -- which is nothing against the service's documented rate limits.
+  //
+  // What narrowing then saves is the calls themselves: thirteen requests and their payloads that
+  // were never wanted, rather than a filter over bytes already downloaded.
   async *getLocalization(versionString) {
-    if (this.languages.all) {
+    // An swgoh-comlink too old to accept a locale suffix has already been discovered by a previous
+    // update, and asks nothing more of it.
+    if (this.perLocaleUnsupported) {
       yield* this._localizationBundle(versionString);
       return;
     }
 
+    // LANGUAGES unset means every language, which per-locale fetching has to enumerate; the
+    // configured set says so directly.
+    const languages = this.languages.all ? KNOWN_LOCALES : this.languages.requested;
     const failures = [];
+    let fetched = 0;
 
-    for (const language of this.languages.requested) {
+    for (const language of languages) {
       try {
         yield* this._localizationBundle(localizationBundleId(versionString, language));
+        fetched++;
       } catch (error) {
-        // Configured languages are deliberately not checked against any list comlink publishes --
-        // its own error message advertises a set that both omits locales that work and invents
-        // ones that do not -- so attempting the fetch is the check, and one language that does not
-        // exist must not cost the thirteen that do.
-        console.warn(`Unable to fetch ${language} localization from ${this.describe()}: ${error.message}`);
-        failures.push(error);
+        // Languages are deliberately not checked against any list comlink publishes -- its own
+        // error message both omits locales that work and invents ones that do not -- so attempting
+        // the fetch is the check, and one language that does not exist must not cost the thirteen
+        // that do. Warned about below rather than here, because a failure only means "no such
+        // language" once some other language has succeeded.
+        failures.push({ language, error });
       }
     }
 
-    // Every single language failing is not a language problem, it is a comlink problem, and an
-    // update that quietly produced no localization at all would take every stat name with it.
-    if (failures.length === this.languages.requested.length) throw failures[0];
+    // Not one locale accepted. That is not fourteen bad language names, it is a comlink that does
+    // not accept the suffix at all -- older instances predate it -- and an existing deployment must
+    // not be broken by this service having got cleverer. Fall back to the one request it has always
+    // made, say so once, and stop asking per locale from here on.
+    if (fetched === 0) {
+      this.perLocaleUnsupported = true;
+      console.warn(
+        `${this.describe()} would not serve localization one locale at a time ` +
+        `(${failures[0].error.message}), so the whole bundle is being fetched in one request ` +
+        `instead. That is what this service has always done and it works, but it holds every ` +
+        `language in memory at once; a newer swgoh-comlink accepts the locale suffix and does not.`
+      );
+
+      yield* this._localizationBundle(versionString);
+      return;
+    }
+
+    for (const { language, error } of failures) {
+      console.warn(`Unable to fetch ${language} localization from ${this.describe()}: ${error.message}`);
+    }
   }
 
   // One request, and whatever languages come back in it.
@@ -243,9 +290,10 @@ module.exports = class ComlinkSource extends DataSource {
     // iterate languages
     for (const [fileName, content] of localizationBundle) {
       const language = toLanguageName(fileName);
-      // Nothing that was not asked for is decoded. Every single-locale response also carries
-      // Loc_Key_Mapping.txt, which holds no stat names at all, so a narrowed deployment would
-      // otherwise decode it once per language for nothing.
+      // Nothing that was not asked for is decoded, whether it arrived in a single-locale response
+      // or in the whole bundle the fallback path fetches. Every response also carries
+      // Loc_Key_Mapping.txt, which a narrowed deployment skips here; a deployment that wants
+      // everything decodes it once per response, as 4 KB of no stat names at all.
       if (!this.languages.includes(language)) continue;
 
       let entries;

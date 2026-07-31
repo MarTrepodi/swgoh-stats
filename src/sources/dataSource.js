@@ -8,8 +8,17 @@
 //
 // The third is load-bearing rather than stylistic. Yielding one language at a time is how the
 // memory budget is enforced structurally rather than by convention: a source physically cannot
-// hold fourteen languages at once without going out of its way to do so. A source that cannot
-// stream still presents this shape and decodes one language at a time internally.
+// hold fourteen languages at once without going out of its way to do so. Yielding is not on its
+// own enough, though -- a source that downloads all fourteen and then yields them one by one has
+// held all fourteen, however tidy the generator looks -- so each source fetches per language as
+// well, which for swgoh-comlink means one request per locale rather than one bundle.
+//
+// One qualification, stated plainly rather than glossed: an swgoh-comlink old enough to refuse a
+// locale-suffixed bundle id leaves that source no choice but the single request it has always
+// made, and there every language's compressed bytes are resident at once. That fallback is the
+// only path in this service where that is still true, it is logged when it happens, and it costs
+// a localization phase peaking at 288-336 MB rather than 145-147 MB -- measured, both ways, by
+// scripts/memory-test.sh.
 //
 // Everything else -- where the data is written, how versions are compared, when an update runs --
 // belongs to DataBuilder and is the same whichever source is in use.

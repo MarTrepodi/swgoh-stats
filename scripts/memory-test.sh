@@ -18,6 +18,11 @@
 #     how often this script looks at it
 #   * the container's OOMKilled flag decides whether a failure was the OOM killer, as opposed to a
 #     timeout or a startup error
+#   * localization is measured separately as well as within the whole. Game data peaks first and
+#     far higher, so it hides everything localization does; from the moment the service says it is
+#     fetching localization, usage is sampled inside the container and the maximum reported, which
+#     is how a change to localization fetching gets a number rather than a claim. That figure is
+#     sampled rather than a kernel high-water mark, for the reason given where it is taken
 #
 # One caveat on the number it reports: reading the cgroup uses `docker exec`, which starts a shell
 # inside the very cgroup being measured, so each sample charges a little memory against the same
@@ -85,7 +90,9 @@ Options:
   --timeout SECONDS    How long to wait for the update to finish. Default 900.
   --poll SECONDS       How often to sample the cgroup. Default 2. Each sample runs a shell inside
                        the container, so it costs a little of the memory being measured; raise it
-                       when measuring close to the floor.
+                       when measuring close to the floor. Lower it when the localization figure is
+                       what you are after: the phase lasts seconds, and its high-water mark is
+                       reset when this notices the phase has begun.
   --port PORT          Host port to publish for the post-update checks. Default 3223.
   --image NAME         Tag to build. Default swgoh-stats:memory-test.
   --working-tree       Build from tracked files as they are in the working tree, rather than from
@@ -110,6 +117,13 @@ Examples:
 
   # The same, with USE_ITEMS. This is expected to complete.
   scripts/memory-test.sh --client-url http://comlink:3000 --env USE_ITEMS=true
+
+  # What localization costs on its own, all fourteen languages and then one. --limit is raised
+  # above the budget so that game data, which is measured elsewhere, cannot end the run first.
+  scripts/memory-test.sh --client-url http://comlink:3000 --env USE_ITEMS=true \
+    --limit 1g --poll 1
+  scripts/memory-test.sh --client-url http://comlink:3000 --env USE_ITEMS=true \
+    --limit 1g --poll 1 --env LANGUAGES=eng_us
 EOF
 }
 
@@ -308,22 +322,82 @@ sample_cgroup() {
   ' 2>/dev/null
 }
 
+# Localization is the second half of an update and the cheaper half, so the container's overall
+# high-water mark says nothing about it: game data peaks first and higher, and hides it entirely.
+# The kernel's mark cannot be reset at the phase boundary to expose it -- /sys/fs/cgroup is mounted
+# read-only inside the container, and a reset is per-open-file-descriptor anyway, which does not
+# survive a `docker exec` -- so the phase is sampled instead.
+#
+# One shell inside the container for the whole phase, reading memory.current with the `read`
+# builtin so that no process is spawned per sample, keeping the maximum in a file for this script
+# to collect when the update finishes. Two things follow from it being sampling:
+#
+#   * it understates a peak shorter than the sampling interval, so the figure is a floor
+#   * the sampler itself is charged to the cgroup being measured, about a megabyte for the busybox
+#     `sleep` between samples
+#
+# Both apply equally to any two runs being compared, which is what the number is for.
+#
+# What the phase started at is reported alongside its peak, because neither is the whole answer. A
+# cgroup's usage does not fall back to nothing when game data is done with: freed heap is not
+# returned to the kernel and the files written on the way are still in page cache, so a couple of
+# hundred megabytes are already charged before localization asks for a single byte. The peak is
+# what the container has to survive; the rise above the starting point is what localization itself
+# cost, and how much of that rise the already-large heap absorbs varies from run to run.
+LOCALIZATION_SAMPLE_INTERVAL="0.2"
+LOCALIZATION_PEAK_PATH="/tmp/swgoh-stats-localization-peak"
+
+start_localization_sampler() {
+  docker exec -d "$CONTAINER_NAME" sh -c "
+    for file in /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory/memory.usage_in_bytes; do
+      [ -r \"\$file\" ] || continue
+
+      start=''
+      max=0
+      while read -r value < \"\$file\"; do
+        [ -z \"\$start\" ] && start=\"\$value\"
+        [ \"\$value\" -gt \"\$max\" ] && max=\"\$value\"
+        printf '%s %s' \"\$start\" \"\$max\" > '$LOCALIZATION_PEAK_PATH'
+        sleep $LOCALIZATION_SAMPLE_INTERVAL
+      done
+      exit 0
+    done
+    exit 1
+  " >/dev/null 2>&1
+}
+
+read_localization_peak() {
+  docker exec "$CONTAINER_NAME" sh -c "cat '$LOCALIZATION_PEAK_PATH' 2>/dev/null" 2>/dev/null
+}
+
 PEAK_BYTES=0
 PEAK_FILE=""
 OUTCOME=""
 STARTED_AT="$(date +%s)"
 POLL_LOG="$(mktemp "${TMPDIR:-/tmp}/swgoh-stats-memory-test-poll.XXXXXX")"
 
+# The localization phase, tracked alongside the run as a whole.
+LOCALIZATION_SEEN="false"
+LOCALIZATION_MEASURED="false"
+LOCALIZATION_PEAK_BYTES=0
+LOCALIZATION_START_BYTES=0
+LOCALIZATION_STARTED_AT=0
+LOCALIZATION_ELAPSED=""
+
+record_sample() {
+  local reading="$1" value
+
+  [[ -z "$reading" ]] && return 0
+  value="${reading##* }"
+  [[ "$value" =~ ^[0-9]+$ ]] || return 0
+
+  (( value > PEAK_BYTES )) && PEAK_BYTES="$value"
+  PEAK_FILE="${reading%% *}"
+  return 0
+}
+
 while true; do
-  reading="$(sample_cgroup || true)"
-  if [[ -n "$reading" ]]; then
-    file="${reading%% *}"
-    value="${reading##* }"
-    if [[ "$value" =~ ^[0-9]+$ ]] && (( value > PEAK_BYTES )); then
-      PEAK_BYTES="$value"
-    fi
-    PEAK_FILE="$file"
-  fi
+  record_sample "$(sample_cgroup || true)"
 
   state="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' \
     "$CONTAINER_NAME" 2>/dev/null || echo 'gone 0 false')"
@@ -347,16 +421,31 @@ while true; do
   # failure becomes the pipeline's, so a completed update would read as still running and the
   # script would sit here until --timeout. The file has no such failure mode.
   docker logs "$CONTAINER_NAME" > "$POLL_LOG" 2>&1 || true
+
+  # dataBuilder logs this before it fetches a single localization byte, so the mark is reset at the
+  # start of the phase rather than part way through it. Up to one --poll interval of the phase has
+  # already happened by the time this is noticed, which is why measuring localization wants a
+  # smaller --poll than measuring a whole run does.
+  if [[ "$LOCALIZATION_SEEN" == "false" ]] && grep -q 'Updating localization to version' "$POLL_LOG"; then
+    LOCALIZATION_SEEN="true"
+    LOCALIZATION_STARTED_AT="$(date +%s)"
+    start_localization_sampler
+  fi
+
   if grep -q 'Data updates complete!' "$POLL_LOG"; then
     # One last read now that the work is done: the high-water mark includes everything.
-    reading="$(sample_cgroup || true)"
-    if [[ -n "$reading" ]]; then
-      value="${reading##* }"
-      if [[ "$value" =~ ^[0-9]+$ ]] && (( value > PEAK_BYTES )); then
-        PEAK_BYTES="$value"
+    record_sample "$(sample_cgroup || true)"
+
+    if [[ "$LOCALIZATION_SEEN" == "true" ]]; then
+      LOCALIZATION_ELAPSED=$(( $(date +%s) - LOCALIZATION_STARTED_AT ))
+      sampled="$(read_localization_peak || true)"
+      if [[ "$sampled" =~ ^[0-9]+\ [0-9]+$ ]]; then
+        LOCALIZATION_START_BYTES="${sampled%% *}"
+        LOCALIZATION_PEAK_BYTES="${sampled##* }"
+        LOCALIZATION_MEASURED="true"
       fi
-      PEAK_FILE="${reading%% *}"
     fi
+
     OUTCOME="completed"
     break
   fi
@@ -456,6 +545,21 @@ case "$PEAK_FILE" in
     PEAK_METHOD="$PEAK_FILE (instantaneous usage sampled every ${POLL}s - understates the peak)" ;;
 esac
 
+# How localization alone did, which the overall peak hides: game data peaks first and higher, so
+# a change to how localization is fetched moves this number and not that one.
+if [[ "$LOCALIZATION_MEASURED" == "true" && "$OUTCOME" == "completed" ]]; then
+  LOCALIZATION_REPORT="$(as_mb "$LOCALIZATION_PEAK_BYTES") MB peak over ${LOCALIZATION_ELAPSED}s,"
+  LOCALIZATION_REPORT="$LOCALIZATION_REPORT $(as_mb $(( LOCALIZATION_PEAK_BYTES - LOCALIZATION_START_BYTES ))) MB"
+  LOCALIZATION_REPORT="$LOCALIZATION_REPORT above the $(as_mb "$LOCALIZATION_START_BYTES") MB the phase"
+  LOCALIZATION_REPORT="$LOCALIZATION_REPORT started at (sampled every ${LOCALIZATION_SAMPLE_INTERVAL}s - a floor)"
+elif [[ "$LOCALIZATION_SEEN" == "true" && "$OUTCOME" == "completed" ]]; then
+  LOCALIZATION_REPORT="not measured - the container's cgroup could not be sampled"
+elif [[ "$OUTCOME" == "completed" ]]; then
+  LOCALIZATION_REPORT="not measured - this run updated no localization"
+else
+  LOCALIZATION_REPORT="not measured - the run did not complete"
+fi
+
 describe_env() {
   local described=""
   [[ "$SOURCE" != "comlink" ]] && described="DATA_SOURCE=$SOURCE"
@@ -526,6 +630,7 @@ else
 fi
 printf '\n'
 printf ' read from     : %s\n' "$PEAK_METHOD"
+printf ' localization  : %s\n' "$LOCALIZATION_REPORT"
 printf ' limit         : %s MB, no swap\n' "$LIMIT_MB"
 printf ' source        : %s\n' "$SOURCE"
 printf ' configuration : %s\n' "$(describe_env)"

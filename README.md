@@ -75,11 +75,24 @@ LANGUAGES=eng_us,ger_de
 Leaving it unset fetches every language the source offers, which is what has always happened, so a
 deployment that changes nothing sees nothing change.
 
-The saving is on the wire. Against swgoh-comlink a narrowed deployment asks for one language at a
+The saving is on the wire. Against swgoh-comlink every deployment now asks for one language at a
 time, using the locale suffix the localization endpoint accepts — a single language is a fifteenth
-of the size of the full bundle (2.08 MiB against 32.13 MiB zipped), and fourteen single-language
-requests take about as long in total as one request for all of them. It is not a filter applied to
-a bundle that has already been downloaded.
+of the size of the full bundle (2.08 MiB against 32.13 MiB zipped). Narrowing means making one
+request instead of fourteen; it is not a filter applied to a bundle that has already been
+downloaded.
+
+Fetching per language rather than in one bundle is worth having even when you want all fourteen,
+because swgoh-comlink cannot stream a response: whatever is asked for is fully in memory before any
+of it is decoded. Measured through `scripts/memory-test.sh` with `USE_ITEMS=true` in a 512MB
+container, all fourteen languages either way, the localization phase peaked at 288–336MB when it
+asked for the bundle and 145–147MB asking one locale at a time, and the whole cold-start update
+peaked at ~335MB against ~313MB. It costs the extra requests: 12–13 seconds of localization became
+10–20 seconds.
+
+Fetching per locale needs a swgoh-comlink new enough to accept the suffix, which is every version
+whose published API description mentions it. An older one that refuses it is not broken by this:
+the whole bundle is fetched in a single request exactly as before, a warning says so once, and the
+memory figures above are the ones you keep.
 
 A few rules are worth knowing before you narrow:
 
@@ -158,6 +171,11 @@ start measured ~580MB.
 Note that `USE_UNZIP=true` substantially increases memory usage during localization updates and
 should be avoided on memory constrained hosts.
 
+Localization is the cheaper half of an update and the harness reports it separately, because the
+peak above is game data's and hides it. The figures in [Languages](#languages) — 288–336MB down to
+145–147MB for all fourteen languages — are that line, from the same runs as the `USE_ITEMS=true`
+row of this table.
+
 ## Re-deriving these figures
 
 The numbers above are not folklore — `scripts/memory-test.sh` produces them, and you can run it
@@ -180,6 +198,18 @@ npm run test:memory -- --client-url http://your-comlink:3000 --limit 1g --env US
 
 # USE_ITEMS in a 512MB container. Expected to complete, and to report a peak around 315MB.
 npm run test:memory -- --client-url http://your-comlink:3000 --env USE_ITEMS=true
+```
+
+Every run also reports what localization alone peaked at, sampled from the moment the service says
+it has started fetching it. Sampling understates a short peak, so treat that one as a floor, and
+pass `--poll 1` when it is the figure you are after — the phase lasts seconds. Comparing it across
+a change is what it is for:
+
+```sh
+# What localization costs, before and after a change to how it is fetched.
+npm run test:memory -- --client-url http://your-comlink:3000 --env USE_ITEMS=true --poll 1
+npm run test:memory -- --client-url http://your-comlink:3000 --env USE_ITEMS=true --poll 1 \
+  --working-tree
 ```
 
 Each invocation exits non-zero if the result is not the one named, so a change that reintroduces
