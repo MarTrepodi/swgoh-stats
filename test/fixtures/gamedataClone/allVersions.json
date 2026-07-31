@@ -1,10 +1,10 @@
 {
-  "gameVersion": "0.38.1:KXhT2Xh5TDyolkfWbMedww",
-  "localeVersion": "mpomIBgkS_CFcTWMxKn5ZA",
+  "gameVersion": "0.40.2:q27-gLvqThGeu53SKByhjg",
+  "localeVersion": "MQ6wxT78QUKYYWSf0FMT8w",
   "assetVersion": "100043",
-  "gameData.json": "0.38.1:KXhT2Xh5TDyolkfWbMedww",
-  "units_gas.json": "0.38.1:KXhT2Xh5TDyolkfWbMedww",
-  "Loc_ENG_US.txt.json.br": "mpomIBgkS_CFcTWMxKn5ZA",
-  "Loc_GER_DE.txt.json.br": "mpomIBgkS_CFcTWMxKn5ZA",
-  "Loc_Key_Mapping.txt.json.br": "mpomIBgkS_CFcTWMxKn5ZA"
+  "gameData.json": "0.40.2:q27-gLvqThGeu53SKByhjg",
+  "units_gas.json": "0.40.2:q27-gLvqThGeu53SKByhjg",
+  "Loc_ENG_US.txt.json.br": "MQ6wxT78QUKYYWSf0FMT8w",
+  "Loc_GER_DE.txt.json.br": "MQ6wxT78QUKYYWSf0FMT8w",
+  "Loc_Key_Mapping.txt.json.br": "MQ6wxT78QUKYYWSf0FMT8w"
 }

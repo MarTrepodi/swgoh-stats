@@ -6,7 +6,9 @@
 // contract that /api consumers depend on has changed.
 //
 // The numbers below were computed by this service from test/fixtures/statCalcData, which is a slice
-// of the bundled game data (version 0.38.1). They are genuine stat calculations, not invented.
+// of the bundled game data (version 0.40.2). They are genuine stat calculations, not invented, so
+// refreshing the bundled data can legitimately move them -- see "Bundled data" in the README, which
+// says how to re-check them rather than adjust them until this goes green.
 //
 // The fixture reaches the service the way an operator's own directory of files does, through
 // LOCAL_DATA_PATH -- see helpers/app. So these assertions also pin that the local-file source
@@ -48,7 +50,7 @@ const LUKE_AT_MAX = {
       'Health': 82172,
       'Strength': 3569,
       'Agility': 2199,
-      'Intelligence': 1978,
+      'Tactics': 1978,
       'Speed': 112,
       'Physical Damage': 9063,
       'Special Damage': 6747,
@@ -74,7 +76,7 @@ const LUKE_AT_MAX = {
     growthModifiers: {
       'Strength': 25.900000000000002,
       'Agility': 21.7,
-      'Intelligence': 20.1
+      'Tactics': 20.1
     },
     gear: {},
     mods: {}
@@ -88,7 +90,7 @@ const FALCON_AT_MAX = {
       'Health': 14544,
       'Strength': 808,
       'Agility': 1625,
-      'Intelligence': 808,
+      'Tactics': 808,
       'Speed': 100,
       'Physical Damage': 2275,
       'Special Damage': 1939,
@@ -128,7 +130,7 @@ const FALCON_AT_MAX = {
     growthModifiers: {
       'Strength': 6.2,
       'Agility': 12.5,
-      'Intelligence': 6.2
+      'Tactics': 6.2
     }
   }
 };
@@ -310,7 +312,7 @@ describe('useMax and useValues', () => {
     assert.deepEqual(unit.stats.growthModifiers, {
       'Strength': 24.7,
       'Agility': 20.900000000000002,
-      'Intelligence': 19.400000000000002
+      'Tactics': 19.400000000000002
     });
   });
 

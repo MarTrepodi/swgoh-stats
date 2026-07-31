@@ -28,7 +28,7 @@ For further help using this tool see the [wiki](https://github.com/swgoh-utils/s
 - USE_ITEMS - Fetches the game data using the `items` parameter, requesting only the seven collections the stat calculator actually needs. This is by far the least memory intensive option and is also the fastest.  Requires a swgoh-comlink version that supports the `items` parameter on `/data`.  Takes precedence over USE_SEGMENTS when both are set.  Defaults to false.  See [memory usage](#memory-usage).
 - USE_SEGMENTS - Fetches the game data using segments parameter. Fetching in segments may be less memory intensive, but may take longer.  Defaults to false.
 - USE_UNZIP - Fetches the localization bundle game data as either a base64 string that needs to be unzipped, or a JSON object that has already been unzipped and processed.  Fetching as JSON is more memory intensive for the client.  Defaults to false (client does not request bundle as unzipped files in a json object).
-- ZIP_GAME_DATA - creates/updates a zip of the game data during game data updtes.  Used when bundling a zip of the game data with the docker container which is used to speed up startup when no data exists.  This is not necessary to enable if not building a container to publish.  Defaults to false.
+- ZIP_GAME_DATA - creates/updates a zip of the game data during game data updtes.  Used when bundling a zip of the game data with the docker container which is used to speed up startup when no data exists.  This is not necessary to enable if not building a container to publish.  Defaults to false.  It works from whichever source the service is configured for; `npm run bundle:refresh` is this flag driven from the gamedata repository, and is the documented way to rebuild the bundle. See [bundled data](#bundled-data).
 
 # Data versions
 
@@ -370,6 +370,96 @@ Data already on disk is not rewritten; both fixes take effect the next time the 
 
 If a stat name key ever stops matching the game's data again, the update logs a warning naming the key, so the next rename does not go unnoticed the way this one did.
 
+# Bundled data
+
+The image ships with a copy of the game data and all fourteen languages, at `src/statCalcData.zip`.
+It is the **cold-start fallback**, and nothing else: when the service starts and finds no usable data
+in `DATA_PATH` — which is every fresh container — it unpacks the bundle into `DATA_PATH` and answers
+`/api` from it until the first update replaces it. That is a supported thing to be doing and a
+temporary thing to be doing, so the service [says so in its log](#startup-warnings) every time it
+starts on bundled data, naming the version.
+
+It is the fallback for **every** source, including [`gamedata`](#the-gamedata-repository) and
+[`local`](#local-files). A deployment whose source is unreachable therefore still starts, still
+serves, and still tells you what is wrong — rather than failing at startup with nothing to read. The
+one thing it does not paper over is a `local` input directory this service cannot use, which stops
+the service on purpose; see [startup warnings](#startup-warnings).
+
+It is not a source. There is no value of `DATA_SOURCE` that selects it, and the service never
+prefers it over data it already has.
+
+## What the committed bundle holds
+
+<!-- bundled-data:start -->
+
+- **Game data** — `0.40.2:q27-gLvqThGeu53SKByhjg`
+- **Localization** — `MQ6wxT78QUKYYWSf0FMT8w`
+- **Languages** — 14: chs_cn, cht_cn, eng_us, fre_fr, ger_de, ind_id, ita_it, jpn_jp, kor_kr, por_br, rus_ru, spa_xm, tha_th, tur_tr
+- **Built** — 2026-07-31, from https://raw.githubusercontent.com/swgoh-utils/gamedata/main
+
+<!-- bundled-data:end -->
+
+That block is written by the refresh command below, from the zip itself, so it says what is actually
+committed rather than what somebody remembered to type. It is here because this is where a
+maintainer will look when deciding whether the bundle needs refreshing again — the last time it went
+stale, it sat two game versions behind for months, and nothing anywhere said so.
+
+## Refreshing it
+
+```sh
+npm run bundle:check     # what the bundle holds, and what the repository is publishing right now
+npm run bundle:refresh   # rebuild src/statCalcData.zip from the repository, and verify it
+```
+
+Both read [the gamedata repository](#the-gamedata-repository) and nothing else. **No swgoh-comlink,
+no credentials, no access keys and no GitHub token** — the repository is public files over HTTPS, so
+a refresh is one command on any machine that can reach `raw.githubusercontent.com`. `--url` (or
+`GAMEDATA_URL`) points either command at a mirror or a fork of the same layout.
+
+`bundle:refresh` runs the service against a throwaway working directory with `DATA_SOURCE=gamedata`
+and `ZIP_GAME_DATA=true`, then reads the zip back and checks it. So the bundle is built by exactly
+the code that builds an operator's data, and the `ZIP_GAME_DATA` path stays exercised rather than
+becoming the thing nobody runs. That flag continues to work as it always has: enabling it on a
+running service still rewrites the zip during a game data update, from whichever source that service
+is configured for.
+
+The refresh reads nothing from your environment except the repository url. A maintainer's own `.env`
+naming a comlink and a narrowed `LANGUAGES` would otherwise produce an image that cold-starts in two
+languages.
+
+## Verifying before you commit
+
+`bundle:refresh` refuses a bundle it would not want to ship, and says which check failed. It reads
+the zip it has just written and requires that the game data has every collection the calculator
+needs and no dangling references, that all fourteen languages are present and none of them is empty,
+that `eng_us` — what `/api` falls back to — is among them, and that `dataVersion.json` agrees with
+what is really in the archive. If any of those fails the zip on disk is already rewritten, so put the
+committed one back with `git checkout -- src/statCalcData.zip`. It also warns, without failing, when
+a stat name key in `src/statEnumMap.json` matched nothing — that is the game having renamed a stat,
+and it wants a new key adding alongside the old one before the bundle ships.
+
+Two things then have to follow the new data, and the command prints both:
+
+```sh
+node test/fixtures/generate.js   # re-derive the test fixtures from the refreshed zip
+npm test                         # the pinned stat values move when the game data does
+```
+
+The [test fixtures](#tests) are a slice of the bundle, and `test/api.test.js` pins real stat values
+computed from them, so a game data change is expected to move some of those numbers. Re-check them
+rather than adjusting them until the suite is green: a stat that moved because the game rebalanced a
+character is fine, and a stat that moved because a collection arrived in a different shape is not.
+
+Three files pin version strings that a refresh moves, and each does it deliberately rather than by
+reading the new zip — a test that read the version out of the same file it is checking could not
+tell whether it still worked. Their failures name the value to replace:
+`test/guardrails.test.js` pins the bundled version the startup warning has to quote,
+`test/dataVersion.test.js` pins the fixture's own record, and `test/bundledData.test.js` pins the
+stats a cold start computes.
+
+Then commit the zip, the fixtures, the README block and the pinned values together — they describe
+one snapshot, and splitting them leaves the suite red on whichever half lands first.
+
 # Memory usage
 
 Game data updates are by far the most memory intensive thing this service does. How the game data
@@ -565,7 +655,15 @@ service's own layout, and `test/fixtures/gamedataClone` in the layout a clone of
 repository has — the second derived from the first, so a test can assert that both produce
 byte-identical output and mean it. Regenerate both with `node test/fixtures/generate.js` after
 refreshing the bundled zip, then re-check the stat values pinned in `test/api.test.js` against the
-new data.
+new data. See [bundled data](#bundled-data) for the whole procedure.
+
+One test does not use the fixtures at all: it cold-starts the service over an empty working
+directory with its source pointed at a dead port, which is what every fresh container does, and
+asserts that `/api` answers with correct stats in all fourteen languages out of
+[the bundle](#bundled-data) — and that the service says so. That is the one startup nobody watches,
+and the only one where being wrong means a container that serves nothing. The same file checks that
+the committed zip is fit to ship, using the same checks `npm run bundle:refresh` applies to a zip it
+has just built, so a half-built bundle is caught by the suite rather than by an operator.
 
 The [gamedata repository](#the-gamedata-repository) tests stand up a loopback HTTP server that
 behaves the way raw.githubusercontent.com was measured to behave — gzip negotiation, and a

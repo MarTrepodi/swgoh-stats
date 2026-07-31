@@ -21,15 +21,21 @@ const DataBuilder = require('../src/dataBuilder');
 const FIXTURE = path.join(__dirname, 'fixtures', 'statCalcData');
 
 // Exactly the shape every release before this one wrote: two versions, a language list, and no
-// word about where any of it came from.
+// word about where any of it came from. It is also, deliberately, what the fixture's own
+// dataVersion.json holds -- so refreshing the bundle moves these two version strings, and
+// `node test/fixtures/generate.js` prints what to put here. See "Bundled data" in the README.
 const LEGACY_RECORD = {
-  game: '0.38.1:KXhT2Xh5TDyolkfWbMedww',
-  language: 'mpomIBgkS_CFcTWMxKn5ZA',
+  game: '0.40.2:q27-gLvqThGeu53SKByhjg',
+  language: 'MQ6wxT78QUKYYWSf0FMT8w',
   languages: ['eng_us', 'ger_de']
 };
 
-const NEW_GAME_VERSION = '0.40.2:A0y4VNgeTKaWaXgEbWR2Lg';
+// Versions no source has ever published, so that "the version moved" cannot accidentally become
+// "the version is the one already on disk" the next time the fixture is regenerated.
+const NEW_GAME_VERSION = '0.41.0:A0y4VNgeTKaWaXgEbWR2Lg';
 const NEW_LOCALIZATION_VERSION = 'aBcDeFgHiJkLmNoPqRsTuV';
+
+const escaped = (version) => version.replace(/\./g, '\\.');
 
 const legacy = () => JSON.parse(JSON.stringify(LEGACY_RECORD));
 
@@ -247,8 +253,8 @@ describe('a real update check over a directory written by an older release', () 
   // An operator watching the log has to be able to tell a pass that was skipped from one that
   // silently repeated itself.
   it('says in the log that each pass was skipped, and why', () => {
-    assert.ok(logged.some(line => /No game data update needed.*0\.38\.1/.test(line)), logged.join('\n'));
-    assert.ok(logged.some(line => /No localization update needed.*mpomIBgkS/.test(line)), logged.join('\n'));
+    assert.ok(logged.some(line => new RegExp(`No game data update needed.*${escaped(LEGACY_RECORD.game)}`).test(line)), logged.join('\n'));
+    assert.ok(logged.some(line => new RegExp(`No localization update needed.*${escaped(LEGACY_RECORD.language)}`).test(line)), logged.join('\n'));
   });
 });
 
@@ -354,7 +360,7 @@ describe('an update where only one of the two versions moved', () => {
     it('says in the log that the localization pass was skipped, and at what version', async () => {
       const { logged } = await update(NEW_GAME_VERSION, LEGACY_RECORD.language);
 
-      assert.ok(logged.some(line => /No localization update needed.*mpomIBgkS/.test(line)), logged.join('\n'));
+      assert.ok(logged.some(line => new RegExp(`No localization update needed.*${escaped(LEGACY_RECORD.language)}`).test(line)), logged.join('\n'));
     });
   });
 
@@ -385,7 +391,7 @@ describe('an update where only one of the two versions moved', () => {
     it('says in the log that the game data pass was skipped, and at what version', async () => {
       const { logged } = await update(LEGACY_RECORD.game, NEW_LOCALIZATION_VERSION);
 
-      assert.ok(logged.some(line => /No game data update needed.*0\.38\.1/.test(line)), logged.join('\n'));
+      assert.ok(logged.some(line => new RegExp(`No game data update needed.*${escaped(LEGACY_RECORD.game)}`).test(line)), logged.join('\n'));
     });
   });
 

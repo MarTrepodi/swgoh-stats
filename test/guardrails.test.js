@@ -25,9 +25,14 @@ const { BUNDLED_SOURCE } = require('../src/dataVersion');
 const FIXTURE = path.join(__dirname, 'fixtures', 'statCalcData');
 
 // The version baked into src/statCalcData.zip. Asserted against rather than read back out of the
-// zip, so that ticket 12 refreshing the bundle has to come past this test rather than through it.
-const BUNDLED_GAME_VERSION = '0.38.1:KXhT2Xh5TDyolkfWbMedww';
+// zip, so that refreshing the bundle has to come past this test rather than through it -- the point
+// of the warning below is that it names a version an operator can compare against the game, and a
+// test that reads the version out of the same zip could not tell whether it still did.
+// `npm run bundle:refresh` prints the new versions; see "Bundled data" in the README.
+const BUNDLED_GAME_VERSION = '0.40.2:q27-gLvqThGeu53SKByhjg';
 const BUNDLED_LANGUAGE_COUNT = 14;
+
+const escaped = (version) => version.replace(/\./g, '\\.');
 
 const inTemporaryDirectory = async (body) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'swgoh-stats-guardrails-'));
@@ -197,7 +202,7 @@ describe('the bundled data warning', () => {
     await inTemporaryDirectory(async (directory) => {
       const { warnings } = await coldStart(directory);
 
-      assert.match(warnings, new RegExp(BUNDLED_GAME_VERSION.replace('.', '\\.')));
+      assert.match(warnings, new RegExp(escaped(BUNDLED_GAME_VERSION)));
     });
   });
 
@@ -238,7 +243,7 @@ describe('the bundled data warning', () => {
       const { warnings } = await coldStart(directory);
 
       assert.match(warnings, /bundled into this image/);
-      assert.match(warnings, new RegExp(BUNDLED_GAME_VERSION.replace('.', '\\.')));
+      assert.match(warnings, new RegExp(escaped(BUNDLED_GAME_VERSION)));
       // No read error this time -- the data was there, it is just still the bundle.
       assert.match(warnings, /no update has replaced it since/);
     });
@@ -283,7 +288,7 @@ describe('the bundled data warning', () => {
       // A new game version, and a localization version the source cannot report -- so localization
       // is left exactly as the bundle had it, unreplaced and unvouched for.
       assert.equal(await checkForUpdatesAgainst(builder, {
-        latestGamedataVersion: '0.40.2:A0y4VNgeTKaWaXgEbWR2Lg',
+        latestGamedataVersion: '0.41.0:A0y4VNgeTKaWaXgEbWR2Lg',
         latestLocalizationBundleVersion: undefined
       }), true);
 
@@ -292,7 +297,7 @@ describe('the bundled data warning', () => {
       assert.equal(record.gameSource, 'comlink');
       assert.equal(record.languageSource, BUNDLED_SOURCE);
       assert.match(warnings, /localization/);
-      assert.doesNotMatch(warnings, /game data\s+0\.38\.1/);
+      assert.doesNotMatch(warnings, new RegExp(`game data +${escaped(BUNDLED_GAME_VERSION)}`));
     });
   });
 

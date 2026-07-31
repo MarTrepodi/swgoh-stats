@@ -35,8 +35,13 @@ const { startRepository } = require('./helpers/gamedataRepository');
 const FIXTURE = path.join(__dirname, 'fixtures', 'statCalcData');
 const BUILT_GAME_DATA = JSON.parse(fs.readFileSync(path.join(FIXTURE, 'gameData.json'), 'utf8'));
 
-const GAME_VERSION = '0.40.2:A0y4VNgeTKaWaXgEbWR2Lg';
-const LOCALE_VERSION = 'MQ6wxT78QUKYYWSf0FMT8w';
+// What the repository under test publishes. Deliberately versions no real source has ever
+// published, and deliberately neither of the ones in the fixture's own dataVersion.json: several
+// tests here start from the fixture and expect the update to actually fetch, which it will not do
+// against a version it already has. Refreshing the bundled data moves the fixture's versions, so
+// these have to stay clear of whatever the game publishes.
+const GAME_VERSION = '0.41.0:A0y4VNgeTKaWaXgEbWR2Lg';
+const LOCALE_VERSION = 'Zt4KpQ81SDaLmYvRc7WEXg';
 
 // Real name keys from src/statEnumMap.json, and one real decorated value per shape the game
 // actually publishes. `UnitStat_Intelligence_TU7` is the renamed key for stat 4; `Güç (GÜÇ)` is the

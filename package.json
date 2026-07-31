@@ -6,7 +6,9 @@
   "scripts": {
     "start": "node app.js",
     "test": "node --test test/*.test.js",
-    "test:memory": "bash scripts/memory-test.sh"
+    "test:memory": "bash scripts/memory-test.sh",
+    "bundle:check": "node scripts/refresh-bundled-data.js --check",
+    "bundle:refresh": "node scripts/refresh-bundled-data.js"
   },
   "dependencies": {
     "@swgoh-utils/comlink": "^2.0.0",
