@@ -54,6 +54,21 @@ swgoh-comlink is older, use `USE_SEGMENTS=true` and give the container at least 
 Note that `USE_UNZIP=true` substantially increases memory usage during localization updates and
 should be avoided on memory constrained hosts.
 
+# tests
+
+```sh
+npm install
+npm test
+```
+
+The suite boots the real Express app with `DATA_PATH` pointed at `test/fixtures/statCalcData` and
+asserts what `/api` returns over HTTP. It needs no network access and no swgoh-comlink instance,
+and it runs on Node's built-in test runner, so there is nothing extra to install.
+
+The fixture is a slice of the game data bundled in `src/statCalcData.zip` — six units and two
+languages — and is committed. Regenerate it with `node test/fixtures/generate.js` after refreshing
+the bundled zip, then re-check the stat values pinned in `test/api.test.js` against the new data.
+
 # building with docker
 docker build -t swgoh-stats .
 

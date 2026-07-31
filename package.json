@@ -4,7 +4,8 @@
   "description": "A Node app for calculating unit stats in EA's Star Wars Galaxy of Heroes.",
   "main": "app.js",
   "scripts": {
-    "start": "node app.js"
+    "start": "node app.js",
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
     "@swgoh-utils/comlink": "^2.0.0",
