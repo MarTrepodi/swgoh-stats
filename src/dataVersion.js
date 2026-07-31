@@ -19,6 +19,11 @@
 //   - **A version the source could not report is not a reason to refetch.** Comparing a recorded
 //     version against nothing must leave the data alone, or a source having a bad minute turns
 //     into a full update on every poll.
+//   - **Deciding that data is already current is itself a finding about that data.** It says the
+//     configured source would have served exactly what is on disk, which is the only thing that can
+//     retire the `bundled` stamp on a deployment whose bundle happens to be current -- no update
+//     runs to retire it. So the decision carries that fact out to its caller rather than
+//     discarding it.
 
 const { createHash } = require('crypto');
 
@@ -74,7 +79,9 @@ const isContentVersion = (version) => typeof version === 'string' && version.sta
 // than silently repeated, and "skipped because it is already at this version" is the only way to
 // tell that from "skipped because something went wrong".
 //
-// Returns `{ update, reason }`.
+// Returns `{ update, reason }`, and on the two outcomes that compared a recorded version against an
+// equal one from the source, `confirms` -- the name of the source that has just vouched for what is
+// on disk. See `markConfirmed`.
 const needsUpdate = (record = {}, kind, { version, source, force = false } = {}) => {
   const field = FIELDS[kind];
 
@@ -109,11 +116,37 @@ const needsUpdate = (record = {}, kind, { version, source, force = false } = {})
   if (recordedSource && source && recordedSource !== source) {
     return {
       update: false,
+      confirms: source,
       reason: `${field.label} already at ${recordedVersion}, produced by ${recordedSource} rather than the configured ${source}`
     };
   }
 
-  return { update: false, reason: `${field.label} already at ${recordedVersion}` };
+  return { update: false, confirms: source, reason: `${field.label} already at ${recordedVersion}` };
+};
+
+// Corrects a record that still names the bundle as the source of data the configured source has
+// since said is current. `_unzipGameData` stamps BUNDLED_SOURCE onto both kinds so that a restart
+// can still tell the data came out of the image, and `markUpdated` clears it -- but only for a kind
+// that actually updated. A bundle that is already at the version the source reports never updates,
+// so nothing would ever clear it, and the deployment would warn about stale bundled data on every
+// restart for as long as that version held. Since the versions are equal the data is the data that
+// source would have served, and the record should say so.
+//
+// Only a version the source actually reported can do this: a source that reported nothing has
+// confirmed nothing, and `needsUpdate` leaves `confirms` off that decision accordingly.
+//
+// Returns whether the record changed, because the caller has to know to write it back out.
+const markConfirmed = (record, kind, decision = {}) => {
+  const field = FIELDS[kind];
+
+  if (!field) throw new Error(`Unknown kind of data '${kind}'`);
+
+  if (!decision.confirms) return false;
+  if (record[field.source] !== BUNDLED_SOURCE) return false;
+
+  record[field.source] = decision.confirms;
+
+  return true;
 };
 
 // Records what an update just produced. Only the kind that was updated is touched, so a record
@@ -130,4 +163,4 @@ const markUpdated = (record, kind, { version, source }) => {
   return record;
 };
 
-module.exports = { KINDS, FIELDS, BUNDLED_SOURCE, needsUpdate, markUpdated, contentVersion, isContentVersion, isSameVersion };
+module.exports = { KINDS, FIELDS, BUNDLED_SOURCE, needsUpdate, markUpdated, markConfirmed, contentVersion, isContentVersion, isSameVersion };

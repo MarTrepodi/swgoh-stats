@@ -255,27 +255,37 @@ describe('the bundled data warning', () => {
     });
   });
 
+  // Drives a real `updateCheck()` against a source reporting whatever versions the test asks for,
+  // which is the only thing that can retire the bundled stamp.
+  const checkForUpdatesAgainst = async (builder, versions) => {
+    const saved = { log: console.log, debug: console.debug, warn: console.warn };
+
+    try {
+      console.log = console.debug = console.warn = () => {};
+
+      builder.gameDataSource = builder.localizationSource = Object.assign(new DataSource('comlink'), {
+        async getVersions() { return versions; },
+        async getGameData() { return { unitData: {} }; }
+      });
+
+      return await builder.updateCheck();
+    } finally {
+      Object.assign(console, saved);
+    }
+  };
+
   // The warning has to stop on its own once the thing it warns about is over, or it becomes
   // scenery. An update replaces the bundled record kind by kind, and the warning follows.
   it('stops naming a kind of data once a real update has replaced it', async () => {
     await inTemporaryDirectory(async (directory) => {
       const { builder } = await coldStart(directory);
 
-      const saved = { log: console.log, debug: console.debug, warn: console.warn };
-      try {
-        console.log = console.debug = console.warn = () => {};
-
-        builder.gameDataSource = builder.localizationSource = Object.assign(new DataSource('comlink'), {
-          async getVersions() {
-            return { latestGamedataVersion: '0.40.2:A0y4VNgeTKaWaXgEbWR2Lg', latestLocalizationBundleVersion: 'mpomIBgkS_CFcTWMxKn5ZA' };
-          },
-          async getGameData() { return { unitData: {} }; }
-        });
-
-        assert.equal(await builder.updateCheck(), true);
-      } finally {
-        Object.assign(console, saved);
-      }
+      // A new game version, and a localization version the source cannot report -- so localization
+      // is left exactly as the bundle had it, unreplaced and unvouched for.
+      assert.equal(await checkForUpdatesAgainst(builder, {
+        latestGamedataVersion: '0.40.2:A0y4VNgeTKaWaXgEbWR2Lg',
+        latestLocalizationBundleVersion: undefined
+      }), true);
 
       const { warnings, record } = await coldStart(directory);
 
@@ -283,6 +293,36 @@ describe('the bundled data warning', () => {
       assert.equal(record.languageSource, BUNDLED_SOURCE);
       assert.match(warnings, /localization/);
       assert.doesNotMatch(warnings, /game data\s+0\.38\.1/);
+    });
+  });
+
+  // The case that made this warning a liability rather than a guardrail. Ticket 12 refreshes the
+  // bundle to the current game version, so every deployment cold-starting before the next version
+  // bump finds the bundle already current -- no update runs, nothing calls `markUpdated`, and the
+  // banner would assert on every restart that no update has replaced the data and that stats
+  // computed from it are wrong, about a deployment that has just been told it is current.
+  // Localization makes this worse rather than better: its version moves far less often than the
+  // game's, so that half can sit at the bundled version for months.
+  it('stops warning once the source reports the bundled data is already current', async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const { builder, record: cold } = await coldStart(directory);
+
+      assert.equal(cold.gameSource, BUNDLED_SOURCE);
+
+      assert.equal(await checkForUpdatesAgainst(builder, {
+        latestGamedataVersion: cold.game,
+        latestLocalizationBundleVersion: cold.language
+      }), false);
+
+      const { warned, record } = await coldStart(directory);
+
+      // The data is untouched -- it was already the right data. Only the record's account of where
+      // it came from has been corrected.
+      assert.equal(record.game, BUNDLED_GAME_VERSION);
+      assert.equal(record.languages.length, BUNDLED_LANGUAGE_COUNT);
+      assert.equal(record.gameSource, 'comlink');
+      assert.equal(record.languageSource, 'comlink');
+      assert.deepEqual(warned, []);
     });
   });
 });

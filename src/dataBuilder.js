@@ -7,7 +7,7 @@ const pipeline = util.promisify(require('stream').pipeline);
 const { primaryNameKeys } = require('./statEnums');
 const { unnamedStats } = require('./localization');
 const { createSources } = require('./sources');
-const { KINDS, FIELDS, BUNDLED_SOURCE, needsUpdate, markUpdated, isSameVersion } = require('./dataVersion');
+const { KINDS, FIELDS, BUNDLED_SOURCE, needsUpdate, markUpdated, markConfirmed, isSameVersion } = require('./dataVersion');
 const { bundledDataWarning } = require('./guardrails');
 const ZIP_FILE = path.join(__dirname, `statCalcData.zip`);
 const UNNAMED_STATS_LOGGED = 10;
@@ -138,8 +138,9 @@ module.exports = class DataBuilder {
       // what is on disk came out of the image rather than off the wire. Without this the warning
       // below would fire once, on the boot that unpacked the zip, and never again -- and a
       // deployment whose source has never once been reachable is exactly the one that needs
-      // telling every time it starts. Both fields are replaced by markUpdated the moment a real
-      // update lands, so the warning stops on its own.
+      // telling every time it starts. Both fields are replaced the moment the configured source
+      // either updates that kind (markUpdated) or reports the version the bundle already carries
+      // (markConfirmed), so the warning stops on its own the first time the source is heard from.
       this._version[FIELDS[KINDS.GAME_DATA].source] = BUNDLED_SOURCE;
       this._version[FIELDS[KINDS.LOCALIZATION].source] = BUNDLED_SOURCE;
       await this.writeFile('dataVersion', this._version);
@@ -510,8 +511,29 @@ module.exports = class DataBuilder {
         console.log(`No localization update needed: ${localizationDecision.reason}.`);
       }
 
-      if (updated) {
+      // A kind that did not update because the source reports the very version already on disk has
+      // been vouched for, and if that data came out of the image the record should stop calling it
+      // bundled. Nothing else can retire that stamp: no update runs, so `markUpdated` is never
+      // reached, and a deployment whose bundle is current would otherwise warn about stale bundled
+      // data on every restart until the game version moved. Rezipping is deliberately not part of
+      // this -- nothing about the data changed, only what the record says produced it.
+      const confirmed = [
+        [KINDS.GAME_DATA, gameDataDecision],
+        [KINDS.LOCALIZATION, localizationDecision]
+      ].filter(([kind, decision]) => markConfirmed(this._version, kind, decision));
+
+      for (const [kind, decision] of confirmed) {
+        console.log(
+          `${FIELDS[kind].label} unpacked from the image is the version ${decision.confirms} reports ` +
+          `as current, so the record now names ${decision.confirms} as its source.`
+        );
+      }
+
+      if (updated || confirmed.length > 0) {
         await this.writeFile('dataVersion', this._version);
+      }
+
+      if (updated) {
         await this._zipGameData();
       }
 
