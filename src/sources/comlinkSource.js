@@ -12,7 +12,7 @@ const { once } = require('events');
 
 const DataSource = require('./dataSource');
 const buildData = require('../buildData');
-const { localizationMap } = require('../statEnums');
+const { collectStatName } = require('../localization');
 
 const INCLUDE_PVE_UNITS = false;
 const GAME_DATA_ITEMS = String(4n | 8n | 32n | 4194304n | 33554432n | 68719476736n | 137438953472n);
@@ -30,15 +30,15 @@ const GAME_DATA_ITEMS = String(4n | 8n | 32n | 4194304n | 33554432n | 6871947673
 // 	public const GameDataItemsEnum UnitDefinitions = 137438953472;
 // }
 
-const processLocalizationLine = (line) => {
+// comlink's localization files are `key|value` text, one entry per line, with `#` comments. What
+// happens to a key/value pair once it has been split out -- whether it names a stat, and what the
+// name actually is once display decoration is off it -- belongs to ../localization.
+const processLocalizationLine = (langMap, line) => {
   if (line.startsWith('#')) return;
-  let [ key, val ] = line.split(/\|/g).map(s => s.trim());
+  const [ key, val ] = line.split(/\|/g).map(s => s.trim());
   if (!key || !val) return;
 
-  if (localizationMap[key]) {
-    val = val.replace(/^\[[0-9A-F]*?\](.*)\s+\(([A-Z]+)\)\[-\]$/, (m,p1,p2) => p1);
-    return [key, val];
-  }
+  collectStatName(langMap, key, val);
 }
 
 const processStreamByLine = async (fileStream) => {
@@ -47,13 +47,7 @@ const processStreamByLine = async (fileStream) => {
   try {
     const rl = createInterface({ input: fileStream });
 
-    rl.on('line', (line) => {
-      const result = processLocalizationLine(line);
-      if (result) {
-        const [key, val] = result;
-        langMap[localizationMap[key]] = val;
-      }
-    });
+    rl.on('line', (line) => processLocalizationLine(langMap, line));
 
     await once(rl, 'close');
   } catch (err) {
@@ -69,11 +63,7 @@ const processFileContentsByLine = (content) => {
   let lines = content.split(/\n/g);
   //Iterate each line and build language index
   for (let i = 0; i < lines.length; i++) {
-    const result = processLocalizationLine(lines[i]);
-    if (result) {
-      const [key, val] = result;
-      langMap[localizationMap[key]] = val;
-    }
+    processLocalizationLine(langMap, lines[i]);
   }
 
   return langMap;

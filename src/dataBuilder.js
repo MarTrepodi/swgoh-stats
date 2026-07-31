@@ -4,9 +4,11 @@ const path = require('path');
 const util = require('util');
 const JSZip = require('jszip');
 const pipeline = util.promisify(require('stream').pipeline);
-const { localizationMap } = require('./statEnums');
+const { primaryNameKeys } = require('./statEnums');
+const { unnamedStats } = require('./localization');
 const { createSources } = require('./sources');
 const ZIP_FILE = path.join(__dirname, `statCalcData.zip`);
+const UNNAMED_STATS_LOGGED = 10;
 
 module.exports = class DataBuilder {
   constructor(options = {}) {
@@ -282,25 +284,53 @@ module.exports = class DataBuilder {
       this._version.language = versionString;
       this._version.languages = [];
 
-      // write out name keys for enums
+      // write out name keys for enums. Written from the canonical nameKey rather than from every
+      // accepted one, so that a stat carrying a compatibility alias is still named the same way it
+      // has always been for callers passing `flags=enums`.
       let statEnums = {};
-      for (const [key, value] of Object.entries(localizationMap)) {
-        statEnums[value] = key;
+      for (const [statID, nameKey] of Object.entries(primaryNameKeys)) {
+        statEnums[statID] = nameKey;
       }
       await this.writeFile('statEnum', statEnums);
 
       // One language at a time: each is written out before the next is asked for, so at most one
       // language's worth of decoded localization is live at any moment. Adding languages costs
       // time rather than memory.
+      const namedStatIDs = new Set();
       for await (const { language, entries } of this.localizationSource.getLocalization(versionString)) {
         if (Object.keys(entries).length > 0) {
           await this.writeFile(language, entries);
           this._version.languages.push(language);
+          for (const statID of Object.keys(entries)) namedStatIDs.add(statID);
         }
       }
+
+      this._warnUnnamedStats(namedStatIDs);
     } catch(error) {
       throw(error);
     }
+  }
+
+  // Once per update, not once per language: a key missing from one language is a translation gap,
+  // a key missing from all fourteen is an upstream rename and wants an operator's attention.
+  _warnUnnamedStats(namedStatIDs) {
+    // An update that produced no localization at all failed for some other reason, which its own
+    // error already reports. Naming all sixty stats here would bury it.
+    if (namedStatIDs.size === 0) return;
+
+    const unnamed = unnamedStats(namedStatIDs);
+    if (unnamed.length === 0) return;
+
+    // The expected case is one or two renamed keys. If a source ever hands back a language that
+    // matches almost nothing, the count is the useful part and sixty key names would only bury it.
+    const listed = unnamed.slice(0, UNNAMED_STATS_LOGGED);
+    const remainder = unnamed.length - listed.length;
+
+    console.warn(
+      `No localization matched ${unnamed.length} stat name key(s): ${listed.join(', ')}` +
+      `${remainder > 0 ? `, and ${remainder} more` : ''}. Those stats will be returned by their ` +
+      `numeric id until src/statEnumMap.json names them as the game data does.`
+    );
   }
 
   async updateCheck(gameVersion, localizationVersion, force = false) {

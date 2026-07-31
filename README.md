@@ -26,6 +26,17 @@ For further help using this tool see the [wiki](https://github.com/swgoh-utils/s
 - USE_UNZIP - Fetches the localization bundle game data as either a base64 string that needs to be unzipped, or a JSON object that has already been unzipped and processed.  Fetching as JSON is more memory intensive for the client.  Defaults to false (client does not request bundle as unzipped files in a json object).
 - ZIP_GAME_DATA - creates/updates a zip of the game data during game data updtes.  Used when bundling a zip of the game data with the docker container which is used to speed up startup when no data exists.  This is not necessary to enable if not building a container to publish.  Defaults to false.
 
+# Stat names
+
+Stat names come from the game's own localization data, keyed by the name keys in `src/statEnumMap.json`. Two long-standing defects in that lookup were fixed, and both change what `/api` returns once the service has fetched localization at least once. Nothing else about the API changed.
+
+- **Stat 4 is named again.** The game renamed `UnitStat_Intelligence` to `UnitStat_Intelligence_TU7` ("Tactics"), so nothing matched and the stat came back keyed by the string `"4"` instead of a name. Both keys are now accepted, so a pinned snapshot old enough to carry the original key still resolves.
+- **Chinese, Japanese, Thai, Russian and Turkish stat names no longer carry display markup.** They were coming back as e.g. `[00FF4B]Güç (GÜÇ)[-]` rather than `Güç`, because the pattern that removes that decoration assumed a space before the abbreviation and a Latin-uppercase abbreviation inside it. Consumers of those five languages that stripped the markup themselves can stop.
+
+Data already on disk is not rewritten; both fixes take effect the next time the localization version changes, or immediately for a fresh `DATA_PATH`.
+
+If a stat name key ever stops matching the game's data again, the update logs a warning naming the key, so the next rename does not go unnoticed the way this one did.
+
 # Memory usage
 
 Game data updates are by far the most memory intensive thing this service does. How the game data

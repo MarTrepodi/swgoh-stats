@@ -250,8 +250,34 @@ describe('language selection', () => {
     const unit = response.json();
     assert.equal(unit.stats.base['1'], 82172);
     assert.equal(unit.stats.base['5'], 112);
-    // stat 4 is Intelligence; ticket 10 changes how this key resolves for freshly fetched data
     assert.equal(unit.stats.base['4'], 1978);
+  });
+
+  // The failure this guards against: a stat whose localization key stops matching upstream loses
+  // its name entirely and comes back keyed by its bare id. Stat 4 did exactly that in production
+  // once its key was renamed, and nothing noticed. The name a stat gets is allowed to change; a
+  // stat arriving with no name at all is a defect.
+  it('names every stat, in every language, unless statIDs was asked for', async () => {
+    for (const query of ['', '?language=ger_de', '?flags=enums']) {
+      const response = await service.get(`/api/characters/JEDIKNIGHTLUKE${query}`);
+
+      assert.equal(response.status, 200);
+      const unit = response.json();
+      const unnamed = Object.keys(unit.stats.base).filter(statName => /^\d+$/.test(statName));
+      assert.deepEqual(unnamed, [], `stats came back unnamed for '${query}'`);
+    }
+  });
+
+  // The five languages whose stat names carried leftover display markup are not in the fixture --
+  // it is a two-language slice -- so the markup rules are pinned in localization.test.js, against
+  // the raw upstream values that only an update ever sees.
+  it('names stats without leftover display markup', async () => {
+    for (const query of ['', '?language=ger_de']) {
+      const response = await service.get(`/api/characters/JEDIKNIGHTLUKE${query}`);
+
+      const decorated = Object.keys(response.json().stats.base).filter(statName => /[\[\]]/.test(statName));
+      assert.deepEqual(decorated, [], `stat names carried display markup for '${query}'`);
+    }
   });
 });
 
