@@ -12,8 +12,16 @@
 // sources on error: a service that silently switches data sources is harder to reason about than
 // one that fails visibly. An unreachable source means the service keeps serving what it already
 // has and retries on the next interval, which is what it has always done.
+//
+// A source can be able to supply one kind of data and not the other, and that is checked here, at
+// startup, rather than discovered part way through an update months later. The gamedata repository
+// is the current example: its game data is published already built and is served today, while its
+// localization needs a streaming brotli decode to stay inside the memory budget and is its own
+// piece of work.
 
 const ComlinkSource = require('./comlinkSource');
+const GamedataSource = require('./gamedataSource');
+const { KINDS } = require('../dataVersion');
 
 const DEFAULT_SOURCE = 'comlink';
 
@@ -23,10 +31,26 @@ const DEFAULT_SOURCE = 'comlink';
 const SOURCE_NAMES = ['comlink', 'gamedata', 'local'];
 
 const IMPLEMENTATIONS = {
-  comlink: ComlinkSource
+  comlink: { source: ComlinkSource, kinds: [KINDS.GAME_DATA, KINDS.LOCALIZATION] },
+  gamedata: { source: GamedataSource, kinds: [KINDS.GAME_DATA] }
 };
 
-const resolveSourceName = (label, configured, sharedDefault) => {
+// How each kind of data is talked about in an error an operator has to act on: what it is called,
+// and which variable they would change.
+const SELECTORS = {
+  [KINDS.GAME_DATA]: { label: 'game data', variable: 'GAME_DATA_SOURCE' },
+  [KINDS.LOCALIZATION]: { label: 'localization', variable: 'LOCALIZATION_SOURCE' }
+};
+
+const supporting = (kind) => Object.entries(IMPLEMENTATIONS)
+  .filter(([, implementation]) => implementation.kinds.includes(kind))
+  .map(([name]) => name);
+
+// Which variable actually chose a source, as well as which source. `DATA_SOURCE=gamedata` and
+// `LOCALIZATION_SOURCE=gamedata` are the same value arriving two different ways, and telling an
+// operator to change a variable they never set is not help.
+const resolveSourceName = (kind, configured, sharedDefault) => {
+  const { label, variable } = SELECTORS[kind];
   const requested = configured || sharedDefault || DEFAULT_SOURCE;
   const name = String(requested).trim().toLowerCase();
 
@@ -36,35 +60,43 @@ const resolveSourceName = (label, configured, sharedDefault) => {
     );
   }
 
-  return name;
-};
+  const implementation = IMPLEMENTATIONS[name];
 
-const createSource = (label, name, options) => {
-  const Implementation = IMPLEMENTATIONS[name];
-
-  if (!Implementation) {
+  if (!implementation) {
     throw new Error(
       `The '${name}' ${label} source is not available yet in this version of swgoh-stats. ` +
       `Currently implemented: ${Object.keys(IMPLEMENTATIONS).join(', ')}.`
     );
   }
 
-  return new Implementation(options);
+  // Selected for a kind it cannot supply. Said at startup and said with the fix in it, because the
+  // shape this arrives in is almost always `DATA_SOURCE=gamedata` -- one variable moving both kinds
+  // at once, where only one of them can move.
+  if (!implementation.kinds.includes(kind)) {
+    throw new Error(
+      `The '${name}' source does not supply ${label} in this version of swgoh-stats, and ` +
+      `${configured ? variable : 'DATA_SOURCE'} selects it for exactly that. Set ` +
+      `${variable}=${supporting(kind)[0]} to leave ${label} where it is while '${name}' supplies ` +
+      `the rest. Sources that supply ${label}: ${supporting(kind).join(', ')}.`
+    );
+  }
+
+  return name;
 };
 
 // Resolves both sources, or throws. Throwing is the point: a misconfigured source should stop the
 // service at startup with a message naming what it accepts, rather than half-start and fail later
 // against a live game update.
 const createSources = (options = {}) => {
-  const gameDataName = resolveSourceName('game data', options.gameDataSource, options.dataSource);
-  const localizationName = resolveSourceName('localization', options.localizationSource, options.dataSource);
+  const gameDataName = resolveSourceName(KINDS.GAME_DATA, options.gameDataSource, options.dataSource);
+  const localizationName = resolveSourceName(KINDS.LOCALIZATION, options.localizationSource, options.dataSource);
 
-  const gameDataSource = createSource('game data', gameDataName, options);
+  const gameDataSource = new IMPLEMENTATIONS[gameDataName].source(options);
   // When both kinds come from the same place they share one instance, so the common case makes
   // one client and one version check rather than two of each.
   const localizationSource = gameDataName === localizationName
     ? gameDataSource
-    : createSource('localization', localizationName, options);
+    : new IMPLEMENTATIONS[localizationName].source(options);
 
   return { gameDataSource, localizationSource };
 };

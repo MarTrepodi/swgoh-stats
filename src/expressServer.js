@@ -20,6 +20,7 @@ const dataBuilder = new DataBuilder({
   useSegments: process.env.USE_SEGMENTS,
   useItems: process.env.USE_ITEMS,
   useUnzip: process.env.USE_UNZIP,
+  gamedataUrl: process.env.GAMEDATA_URL,
   languages: process.env.LANGUAGES,
   defaultLanguage: process.env.DEFAULT_LANGUAGE
 });
