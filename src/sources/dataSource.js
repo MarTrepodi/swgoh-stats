@@ -22,6 +22,13 @@ module.exports = class DataSource {
   // Resolves to { latestGamedataVersion, latestLocalizationBundleVersion }.
   // A source is expected to report both even when it only supplies one of them, because the
   // caller compares each against what it already has on disk.
+  //
+  // A source whose upstream publishes no version of its own -- a directory of files, say -- must
+  // still report one, derived from the content it would serve. `contentVersion()` in
+  // ../dataVersion exists for exactly that: it turns the bytes into a stable identity, so an
+  // unchanged snapshot is not refetched and a changed one is noticed. Reporting nothing is not an
+  // alternative to hashing; the caller reads a missing version as "upstream could not say" and
+  // holds on to what it already has, so data behind a source that reports nothing never updates.
   async getVersions() {
     throw new Error(`The ${this.name} data source cannot report available versions`);
   }

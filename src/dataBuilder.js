@@ -7,6 +7,7 @@ const pipeline = util.promisify(require('stream').pipeline);
 const { primaryNameKeys } = require('./statEnums');
 const { unnamedStats } = require('./localization');
 const { createSources } = require('./sources');
+const { KINDS, needsUpdate, markUpdated, isSameVersion } = require('./dataVersion');
 const ZIP_FILE = path.join(__dirname, `statCalcData.zip`);
 const UNNAMED_STATS_LOGGED = 10;
 
@@ -185,17 +186,22 @@ module.exports = class DataBuilder {
     };
   }
 
+  // Whether what the sources are now reporting differs from what they last reported. Each kind is
+  // compared on its own, so a game data bump and a localization bump are two separate pieces of
+  // news even when they arrive in the same response.
+  //
+  // A kind the source declined to report is treated as no news rather than as a change. Otherwise a
+  // source having a bad minute looks exactly like a new version and sends the whole update path
+  // off to find out that nothing happened.
   _versionCheck(oldVersion, newVersion) {
     let updated = false;
 
-    if (!isStringEqual(oldVersion.latestGamedataVersion, newVersion.latestGamedataVersion)) {
-      updated = true;
-      oldVersion.latestGamedataVersion = newVersion.latestGamedataVersion;
-    }
+    for (const key of ['latestGamedataVersion', 'latestLocalizationBundleVersion']) {
+      if (!newVersion[key]) continue;
+      if (isSameVersion(oldVersion[key], newVersion[key])) continue;
 
-    if (!isStringEqual(oldVersion.latestLocalizationBundleVersion, newVersion.latestLocalizationBundleVersion)) {
       updated = true;
-      oldVersion.latestLocalizationBundleVersion = newVersion.latestLocalizationBundleVersion;
+      oldVersion[key] = newVersion[key];
     }
 
     return updated;
@@ -255,12 +261,31 @@ module.exports = class DataBuilder {
     return this.gameData;
   }
 
+  // Whether each kind of data is out of date, decided independently of the other. The rules and
+  // the reasoning behind them live in ./dataVersion; these two exist so that the decision is
+  // reachable from outside without going through a whole update.
   gameDataNeedsUpdate(versionString, force = false) {
-    return force || !isStringEqual(this._version.game, versionString);
+    return this._gameDataDecision(versionString, force).update;
   }
 
   localizationNeedsUpdate(versionString, force = false) {
-    return force || !isStringEqual(this._version.language, versionString);
+    return this._localizationDecision(versionString, force).update;
+  }
+
+  _gameDataDecision(versionString, force = false) {
+    return needsUpdate(this._version, KINDS.GAME_DATA, {
+      version: versionString,
+      source: this.gameDataSource.name,
+      force: force
+    });
+  }
+
+  _localizationDecision(versionString, force = false) {
+    return needsUpdate(this._version, KINDS.LOCALIZATION, {
+      version: versionString,
+      source: this.localizationSource.name,
+      force: force
+    });
   }
 
   async updateGameData(versionString) {
@@ -269,7 +294,10 @@ module.exports = class DataBuilder {
 
       const gameData = await this.gameDataSource.getGameData(versionString);
 
-      this._version.game = versionString;
+      markUpdated(this._version, KINDS.GAME_DATA, {
+        version: versionString,
+        source: this.gameDataSource.name
+      });
 
       this.gameData = gameData;
       await this.writeFile('gameData', this.gameData);
@@ -281,7 +309,12 @@ module.exports = class DataBuilder {
   async updateLocalizationBundle(versionString) {
     try {
       console.log(`Updating localization to version ${versionString}...`);
-      this._version.language = versionString;
+      markUpdated(this._version, KINDS.LOCALIZATION, {
+        version: versionString,
+        source: this.localizationSource.name
+      });
+      // Rebuilt from what this update actually produces, so the record always names the languages
+      // that are really on disk rather than the ones the last update happened to fetch.
       this._version.languages = [];
 
       // write out name keys for enums. Written from the canonical nameKey rather than from every
@@ -343,23 +376,34 @@ module.exports = class DataBuilder {
         localizationVersion = versions.latestLocalizationBundleVersion;
         versionsFetched = true;
       }
-      const shouldUpdateGameData = this.gameDataNeedsUpdate(gameVersion, force);
-      const shouldUpdateLocalization = this.localizationNeedsUpdate(localizationVersion, force);
+      // The two decisions are taken separately, because the two versions move separately upstream.
+      // Most game updates change the game data and leave localization exactly where it was, and
+      // fetching fourteen unchanged localization files is the single most expensive thing this
+      // service can be talked into doing for no reason at all.
+      const gameDataDecision = this._gameDataDecision(gameVersion, force);
+      const localizationDecision = this._localizationDecision(localizationVersion, force);
 
-      if (!versionsFetched && (shouldUpdateGameData || shouldUpdateLocalization)) {
+      if (!versionsFetched && (gameDataDecision.update || localizationDecision.update)) {
         for (const source of this._sources()) {
           await source.prepareUpdate();
         }
       }
 
-      if (shouldUpdateGameData) {
+      // Say so either way. A pass that is skipped silently is indistinguishable from one that
+      // quietly repeated itself, and an operator watching an update go by is the only person in a
+      // position to notice that it did the wrong amount of work.
+      if (gameDataDecision.update) {
         await this.updateGameData(gameVersion);
         updated = true;
+      } else {
+        console.log(`No game data update needed: ${gameDataDecision.reason}.`);
       }
 
-      if (shouldUpdateLocalization) {
+      if (localizationDecision.update) {
         await this.updateLocalizationBundle(localizationVersion);
         updated = true;
+      } else {
+        console.log(`No localization update needed: ${localizationDecision.reason}.`);
       }
 
       if (updated) {
@@ -390,8 +434,4 @@ module.exports = class DataBuilder {
       throw(error);
     }
   }
-}
-
-function isStringEqual(a, b) {
-  return (a && b && (a.localeCompare(b) === 0));
 }

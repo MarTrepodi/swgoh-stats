@@ -26,6 +26,41 @@ For further help using this tool see the [wiki](https://github.com/swgoh-utils/s
 - USE_UNZIP - Fetches the localization bundle game data as either a base64 string that needs to be unzipped, or a JSON object that has already been unzipped and processed.  Fetching as JSON is more memory intensive for the client.  Defaults to false (client does not request bundle as unzipped files in a json object).
 - ZIP_GAME_DATA - creates/updates a zip of the game data during game data updtes.  Used when bundling a zip of the game data with the docker container which is used to speed up startup when no data exists.  This is not necessary to enable if not building a container to publish.  Defaults to false.
 
+# Data versions
+
+Game data and localization carry their own version strings upstream, and those versions move
+independently — most game updates change the game data and leave localization exactly where it was.
+The service now decides on each separately, so an update that only bumps the game version fetches
+only the game data and does no localization work at all. That is roughly half the work of a full
+update, and by far the larger half of its memory cost. Each check says what it did in the log, so a
+pass that was skipped is distinguishable from one that quietly repeated itself:
+
+```
+No localization update needed: Localization already at mpomIBgkS_CFcTWMxKn5ZA.
+```
+
+`dataVersion.json` in `DATA_PATH` records what the service currently has. It gained two fields:
+
+```json
+{
+  "game": "0.40.2:A0y4VNgeTKaWaXgEbWR2Lg",
+  "gameSource": "comlink",
+  "language": "mpomIBgkS_CFcTWMxKn5ZA",
+  "languageSource": "comlink",
+  "languages": ["eng_us", "ger_de"]
+}
+```
+
+`gameSource` and `languageSource` name which source produced each kind of data. A file written by
+an earlier release has neither, and a missing field means *unknown*, never *stale* — upgrading does
+not trigger an update. Each field is filled in the next time that kind of data is actually fetched.
+
+Changing source does not on its own cause a refetch. swgoh-comlink and `swgoh-utils/gamedata`
+publish byte-identical game data versions, so the same version from a different place is the same
+data; where two sources genuinely disagree, their version strings differ and the ordinary
+comparison catches it. If a source cannot report a version at all, the service keeps what it has
+rather than refetching on every poll.
+
 # Stat names
 
 Stat names come from the game's own localization data, keyed by the name keys in `src/statEnumMap.json`. Two long-standing defects in that lookup were fixed, and both change what `/api` returns once the service has fetched localization at least once. Nothing else about the API changed.
