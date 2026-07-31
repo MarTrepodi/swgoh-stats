@@ -45,6 +45,11 @@ module.exports = class DataSource {
   // Async generator yielding { language, entries } once per language, where `language` is the
   // lower-cased locale token (eng_us) and `entries` maps stat id to localized stat name.
   // Implementations must not accumulate languages: yield each and let it go.
+  //
+  // A deployment may want only some of the languages its source offers, and is given the selection
+  // as `languageSelection` at construction. Honouring it is a source's own business: the caller
+  // drops anything it did not ask for regardless, so this is about not *fetching* what nobody
+  // wants -- which is where the saving is, and which each source has to arrange for itself.
   async *getLocalization(versionString) {
     throw new Error(`The ${this.name} data source cannot supply localization`);
   }

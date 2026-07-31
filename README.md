@@ -13,6 +13,8 @@ For further help using this tool see the [wiki](https://github.com/swgoh-utils/s
 - DATA_SOURCE - where the service gets its data. Accepts `comlink`, `gamedata` or `local`, and defaults to `comlink`, which is where it has always got it. Sets the default for both `GAME_DATA_SOURCE` and `LOCALIZATION_SOURCE`, so for the common case of moving everything at once this is the only variable to set. An unrecognised value stops the service at startup rather than letting it half-start. `gamedata` and `local` are recognised names that are not implemented yet; selecting one reports that plainly.
 - GAME_DATA_SOURCE - where game data specifically comes from. Same values as `DATA_SOURCE`, and defaults to it. Set this only if game data should come from somewhere other than localization.
 - LOCALIZATION_SOURCE - where localization specifically comes from. Same values as `DATA_SOURCE`, and defaults to it. Game data and localization have independent versions and can be sourced independently, so a local swgoh-comlink can be paired with community-published localization or the reverse.
+- LANGUAGES - the languages to fetch, comma separated and matched case-insensitively, e.g. `eng_us,ger_de`. Defaults to unset, which fetches every language the source offers — all fourteen, exactly as it always has. Narrowing this reduces what is downloaded on every localization update, not just what is written. See [languages](#languages).
+- DEFAULT_LANGUAGE - the language `/api` answers with when a request names none, or names one this deployment did not fetch. Defaults to `eng_us`. Always fetched regardless of `LANGUAGES`.
 - DATA_PATH - used to set the directory where game data assets are stored. When run as a docker container, this should be defined as a volume with an absolute path on the local host, such as `-v $(pwd)/statCalcData:/app/statCalcData`.  The default value is the `statCalcData` directory in the current working directory, which in docker is `/app`.
 - UPDATE_INTERVAL - how often to check for game data updates, in minutes.  Defaults to 5 minutes.
 - MAX_LEVEL - defaults to 85
@@ -60,6 +62,50 @@ publish byte-identical game data versions, so the same version from a different 
 data; where two sources genuinely disagree, their version strings differ and the ordinary
 comparison catches it. If a source cannot report a version at all, the service keeps what it has
 rather than refetching on every poll.
+
+# Languages
+
+Every update has always fetched all fourteen languages, whether or not a deployment ever serves
+more than one. `LANGUAGES` names the ones you actually want:
+
+```
+LANGUAGES=eng_us,ger_de
+```
+
+Leaving it unset fetches every language the source offers, which is what has always happened, so a
+deployment that changes nothing sees nothing change.
+
+The saving is on the wire. Against swgoh-comlink a narrowed deployment asks for one language at a
+time, using the locale suffix the localization endpoint accepts — a single language is a fifteenth
+of the size of the full bundle (2.08 MiB against 32.13 MiB zipped), and fourteen single-language
+requests take about as long in total as one request for all of them. It is not a filter applied to
+a bundle that has already been downloaded.
+
+A few rules are worth knowing before you narrow:
+
+- **`DEFAULT_LANGUAGE` is always fetched**, whether or not `LANGUAGES` lists it. It is what `/api`
+  answers with when a request names no language, or names one this deployment did not fetch, so
+  excluding it would leave that fallback with no file to read. Excluding it explicitly logs a
+  warning and fetches it anyway.
+- **A request for a language you did not fetch falls back to the default language**, exactly as a
+  request for an unrecognised language always has. Callers get stat names in another language, not
+  an error.
+- **Adding a language takes effect on the next check**, even though the localization version
+  upstream has not moved. Removing one takes effect immediately and fetches nothing: the files are
+  already on disk and simply stop being offered through `/api`. They are left in `DATA_PATH` — they
+  are stale rather than sensitive — so they remain readable through the static file handler until
+  something removes them.
+- **Language names are not checked against a list.** swgoh-comlink's own error message advertises
+  seventeen locales: it omits four that demonstrably work and adds seven this service has never
+  seen, and the set genuinely differs between sources. So a name is validated by attempting the
+  fetch; one that produces nothing is named in a warning, and the languages that did arrive are
+  unaffected.
+
+`dataVersion.json` gains a `languagesConfigured` field recording the set that was configured when
+the localization was fetched, which is what makes a widened configuration distinguishable from an
+unchanged one. It is absent when every language is wanted, so a deployment that sets neither
+variable writes exactly the record it always has. `languages` continues to list what was actually
+produced.
 
 # Stat names
 
@@ -157,7 +203,7 @@ Everything above is documentation, which reaches the operators who read document
 also says these things in its own log at startup, because the deployment most likely to be
 OOM-killed during the next game update is the one whose operator has never opened this file.
 
-Three warnings can fire, each naming the setting behind it and the measured figures:
+Three concern memory and staleness, each naming the setting behind it and the measured figures:
 
 - **Game data is coming from swgoh-comlink with neither `USE_ITEMS` nor `USE_SEGMENTS` set.** That
   is the fetch path that gets killed in a 512MB container. Stops as soon as either is set.
@@ -167,6 +213,15 @@ Three warnings can fire, each naming the setting behind it and the measured figu
   current as the image, so a deployment stuck on it is computing stats from stale game data. Data
   unpacked from the bundle is marked `"gameSource": "bundled"` in `dataVersion.json`, so the
   warning survives a restart and stops on its own as soon as a real update replaces it.
+
+Two more can fire for a deployment that has narrowed its [languages](#languages), and neither can
+fire for one that has not:
+
+- **`LANGUAGES` does not list `DEFAULT_LANGUAGE`.** It is fetched anyway, because it is what `/api`
+  falls back to. Said once, at startup.
+- **A configured language produced no localization.** Said after the update that tried to fetch it,
+  naming the languages that did arrive so a misspelling is obvious. Nothing checks a language name
+  before the attempt, because no source publishes a list worth trusting.
 
 None of these fire on a well-configured deployment. Each is scoped to the data it actually
 affects — a comlink supplying only localization is never told about `USE_ITEMS` — so a warning in
@@ -181,7 +236,9 @@ npm test
 
 The suite boots the real Express app with `DATA_PATH` pointed at `test/fixtures/statCalcData` and
 asserts what `/api` returns over HTTP. It needs no network access and no swgoh-comlink instance,
-and it runs on Node's built-in test runner, so there is nothing extra to install.
+and it runs on Node's built-in test runner, so there is nothing extra to install. The service reads
+its configuration when it is required, so a test file that needs different environment variables —
+a narrowed `LANGUAGES`, say — boots its own copy in its own file.
 
 The fixture is a slice of the game data bundled in `src/statCalcData.zip` — six units and two
 languages — and is committed. Regenerate it with `node test/fixtures/generate.js` after refreshing

@@ -13,6 +13,7 @@ const { once } = require('events');
 const DataSource = require('./dataSource');
 const buildData = require('../buildData');
 const { collectStatName } = require('../localization');
+const { LanguageSelection } = require('../languages');
 const { comlinkMemoryWarning, unzipWarning } = require('../guardrails');
 const { KINDS } = require('../dataVersion');
 
@@ -74,6 +75,12 @@ const processFileContentsByLine = (content) => {
 // 'Loc_ENG_US.txt' -> 'eng_us'
 const toLanguageName = (fileName) => `${fileName.replace(/(Loc_)|(.txt)/gi,'').toLocaleLowerCase()}`;
 
+// comlink serves a single language when the locale is appended to the bundle id -- 'eng_us' becomes
+// ':ENG_US' on the end of the version string. Confirmed live: the response envelope is identical,
+// the zip is 15.5x smaller (2.08 MiB against 32.13 MiB), all fourteen locale tokens are accepted,
+// and an unknown one raises rather than quietly returning all fourteen.
+const localizationBundleId = (versionString, language) => `${versionString}:${language.toUpperCase()}`;
+
 module.exports = class ComlinkSource extends DataSource {
   constructor(options = {}) {
     super('comlink');
@@ -82,6 +89,9 @@ module.exports = class ComlinkSource extends DataSource {
     this.useSegments = !!(options.useSegments && options.useSegments === "true");
     this.useItems = !!(options.useItems && options.useItems === "true");
     this.useUnzip = !!(options.useUnzip && options.useUnzip === "true");
+    // Defaults to every language, so a source constructed on its own fetches what this service has
+    // always fetched.
+    this.languages = options.languageSelection || new LanguageSelection();
 
     this.clientStub = new ComlinkStub({
       url: this.url,
@@ -184,11 +194,43 @@ module.exports = class ComlinkSource extends DataSource {
 
   // comlink serves the whole localization bundle in one response and cannot stream it, so the
   // bundle is resident while its languages are decoded. Only one decoded language is live at a
-  // time, which is what the interface guarantees; shrinking the bundle itself is a matter of
-  // asking comlink for fewer languages, which is a later concern.
+  // time, which is what the interface guarantees.
+  //
+  // Where the bundle can be made smaller is on the wire. A deployment that wants every language
+  // asks for the bundle exactly as this service always has, in one request. A deployment that has
+  // narrowed its languages asks for one at a time by locale id, so the saving is in what gets
+  // downloaded rather than in what gets thrown away afterwards -- fourteen single-locale calls take
+  // about as long in total as one bare call, and each one is a fifteenth of the size.
   async *getLocalization(versionString) {
+    if (this.languages.all) {
+      yield* this._localizationBundle(versionString);
+      return;
+    }
+
+    const failures = [];
+
+    for (const language of this.languages.requested) {
+      try {
+        yield* this._localizationBundle(localizationBundleId(versionString, language));
+      } catch (error) {
+        // Configured languages are deliberately not checked against any list comlink publishes --
+        // its own error message advertises a set that both omits locales that work and invents
+        // ones that do not -- so attempting the fetch is the check, and one language that does not
+        // exist must not cost the thirteen that do.
+        console.warn(`Unable to fetch ${language} localization from ${this.describe()}: ${error.message}`);
+        failures.push(error);
+      }
+    }
+
+    // Every single language failing is not a language problem, it is a comlink problem, and an
+    // update that quietly produced no localization at all would take every stat name with it.
+    if (failures.length === this.languages.requested.length) throw failures[0];
+  }
+
+  // One request, and whatever languages come back in it.
+  async *_localizationBundle(bundleId) {
     const unzip = this.useUnzip;
-    let localizationBundle = await this.clientStub.getLocalizationBundle(versionString, unzip);
+    let localizationBundle = await this.clientStub.getLocalizationBundle(bundleId, unzip);
 
     if (!unzip) {
       const zipped = await (new JSZip())
@@ -200,6 +242,12 @@ module.exports = class ComlinkSource extends DataSource {
 
     // iterate languages
     for (const [fileName, content] of localizationBundle) {
+      const language = toLanguageName(fileName);
+      // Nothing that was not asked for is decoded. Every single-locale response also carries
+      // Loc_Key_Mapping.txt, which holds no stat names at all, so a narrowed deployment would
+      // otherwise decode it once per language for nothing.
+      if (!this.languages.includes(language)) continue;
+
       let entries;
 
       if (!unzip) {
@@ -209,7 +257,7 @@ module.exports = class ComlinkSource extends DataSource {
         entries = processFileContentsByLine(content);
       }
 
-      yield { language: toLanguageName(fileName), entries };
+      yield { language, entries };
     }
   }
 }

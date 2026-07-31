@@ -37,9 +37,14 @@ const snapshotDirectory = (directory) => {
   return snapshot;
 };
 
-const startFixtureServer = async (fixtureName) => {
+// `environment` holds any other variables the deployment under test has set -- LANGUAGES, say.
+// They go into the real process environment before the require, because that is where the service
+// reads them from; a test file gets one configuration, since requiring the app twice in one process
+// returns the same module.
+const startFixtureServer = async (fixtureName, environment = {}) => {
   const dataPath = path.join(FIXTURE_ROOT, fixtureName);
   process.env.DATA_PATH = dataPath;
+  Object.assign(process.env, environment);
 
   const restoreConsole = muteConsole();
   const app = require('../../src/expressServer');

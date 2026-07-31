@@ -7,7 +7,8 @@ const pipeline = util.promisify(require('stream').pipeline);
 const { primaryNameKeys } = require('./statEnums');
 const { unnamedStats } = require('./localization');
 const { createSources } = require('./sources');
-const { KINDS, FIELDS, BUNDLED_SOURCE, needsUpdate, markUpdated, markConfirmed, isSameVersion } = require('./dataVersion');
+const { LanguageSelection } = require('./languages');
+const { KINDS, FIELDS, BUNDLED_SOURCE, needsUpdate, markUpdated, markConfirmed, markLanguages, isSameVersion } = require('./dataVersion');
 const { bundledDataWarning } = require('./guardrails');
 const ZIP_FILE = path.join(__dirname, `statCalcData.zip`);
 const UNNAMED_STATS_LOGGED = 10;
@@ -18,11 +19,17 @@ module.exports = class DataBuilder {
     this.gameData = {};
     this.zipGameData = !!(options.zipGameData && options.zipGameData === "true");
 
+    // Which languages this deployment wants. Built before the sources, because a source that can
+    // fetch one language at a time needs to know which ones to ask for -- on swgoh-comlink that is
+    // the difference between a 32 MiB bundle and a 2 MiB one.
+    this.languages = new LanguageSelection(options);
+
     // Source selection is read from the environment here rather than threaded through
     // expressServer, so that the Express layer stays unaware of where the data comes from. An
     // explicit option still wins, which is what keeps this constructible in a test.
     const { gameDataSource, localizationSource } = createSources({
       ...options,
+      languageSelection: this.languages,
       dataSource: options.dataSource || process.env.DATA_SOURCE,
       gameDataSource: options.gameDataSource || process.env.GAME_DATA_SOURCE,
       localizationSource: options.localizationSource || process.env.LOCALIZATION_SOURCE
@@ -33,6 +40,7 @@ module.exports = class DataBuilder {
 
     console.log(`Game data source: ${this.gameDataSource.describe()}`);
     console.log(`Localization source: ${this.localizationSource.describe()}`);
+    console.log(`Languages: ${this.languages.describe()}`);
 
     this.updateInterval = options.updateInterval || 5; // in minutes
 
@@ -43,8 +51,18 @@ module.exports = class DataBuilder {
     this._unversionedSources = new Set();
   }
 
+  // What /api can be asked for: the languages the last update actually produced, less any this
+  // deployment is no longer configured to serve. A narrowed configuration takes effect immediately
+  // rather than waiting for an update to stop producing them, so a language that is no longer
+  // wanted cannot be selected even while its file is still on disk.
   getLanguages() {
-    return this._version.languages;
+    return this.languages.available(this._version.languages || []);
+  }
+
+  // The language /api answers with when a request names none, or names one this deployment did not
+  // fetch. It is always fetched, so this always names a file that exists.
+  getDefaultLanguage() {
+    return this.languages.defaultLanguage;
   }
 
   // Every distinct source in use -- one entry in the common case where game data and localization
@@ -201,6 +219,8 @@ module.exports = class DataBuilder {
   // mentioned, because a warning on a correct configuration is how operators learn to ignore all
   // of them.
   _warnAboutConfiguration() {
+    for (const warning of this.languages.warnings()) console.warn(warning);
+
     for (const source of this._sources()) {
       const kinds = [];
       if (source === this.gameDataSource) kinds.push(KINDS.GAME_DATA);
@@ -228,7 +248,7 @@ module.exports = class DataBuilder {
 
     console.warn(bundledDataWarning({
       bundled: bundled,
-      languages: this._version.languages,
+      languages: this.getLanguages(),
       source: this.gameDataSource === this.localizationSource
         ? this.gameDataSource.describe()
         : `${this.gameDataSource.describe()} (game data) and ${this.localizationSource.describe()} (localization)`,
@@ -389,6 +409,9 @@ module.exports = class DataBuilder {
     return needsUpdate(this._version, KINDS.LOCALIZATION, {
       version: versionString,
       source: this.localizationSource.name,
+      // An operator who adds a language has asked for data no version bump will ever announce, so
+      // the configured set is part of this decision and not only of what the update then fetches.
+      languages: this.languages.requested,
       force: force
     });
   }
@@ -418,6 +441,10 @@ module.exports = class DataBuilder {
         version: versionString,
         source: this.localizationSource.name
       });
+      // What was asked for, as opposed to what came back. Recorded even when a language fails, so
+      // that a source having a bad minute over one language does not turn every poll from here on
+      // into a full localization fetch; the next version bump retries it.
+      markLanguages(this._version, this.languages.requested);
       // Rebuilt from what this update actually produces, so the record always names the languages
       // that are really on disk rather than the ones the last update happened to fetch.
       this._version.languages = [];
@@ -436,6 +463,11 @@ module.exports = class DataBuilder {
       // time rather than memory.
       const namedStatIDs = new Set();
       for await (const { language, entries } of this.localizationSource.getLocalization(versionString)) {
+        // A source narrows the fetch itself where it can -- that is where the saving is -- but this
+        // is what decides what ends up on disk, so a source that hands back more than was asked for
+        // costs a decode rather than a file.
+        if (!this.languages.includes(language)) continue;
+
         if (Object.keys(entries).length > 0) {
           await this.writeFile(language, entries);
           this._version.languages.push(language);
@@ -444,6 +476,7 @@ module.exports = class DataBuilder {
       }
 
       this._warnUnnamedStats(namedStatIDs);
+      this._warnMissingLanguages();
     } catch(error) {
       throw(error);
     }
@@ -468,6 +501,31 @@ module.exports = class DataBuilder {
       `No localization matched ${unnamed.length} stat name key(s): ${listed.join(', ')}` +
       `${remainder > 0 ? `, and ${remainder} more` : ''}. Those stats will be returned by their ` +
       `numeric id until src/statEnumMap.json names them as the game data does.`
+    );
+  }
+
+  // A configured language that the update did not produce. This is the only validation there is:
+  // the set of languages a source serves is not reliably discoverable -- swgoh-comlink's own error
+  // message advertises seventeen locales, omitting four that work and adding seven this service has
+  // never seen -- so a name is only knowably wrong once the fetch has been attempted. An operator
+  // who typed one wrong hears about it here rather than discovering it as a missing translation.
+  _warnMissingLanguages() {
+    if (this.languages.all) return;
+
+    const produced = this._version.languages;
+
+    // Nothing at all came back: whatever went wrong is bigger than a language name, and the update
+    // that failed reports it itself.
+    if (produced.length === 0) return;
+
+    const missing = this.languages.requested.filter(language => !produced.includes(language));
+    if (missing.length === 0) return;
+
+    console.warn(
+      `Configured language(s) ${missing.join(', ')} produced no localization and cannot be served. ` +
+      `The set of languages a source offers is not published anywhere reliable, so check the ` +
+      `spelling against the ones that did arrive: ${produced.join(', ')}. They are retried the ` +
+      `next time the localization version changes.`
     );
   }
 

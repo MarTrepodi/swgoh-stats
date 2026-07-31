@@ -19,7 +19,9 @@ const dataBuilder = new DataBuilder({
   zipGameData: process.env.ZIP_GAME_DATA,
   useSegments: process.env.USE_SEGMENTS,
   useItems: process.env.USE_ITEMS,
-  useUnzip: process.env.USE_UNZIP
+  useUnzip: process.env.USE_UNZIP,
+  languages: process.env.LANGUAGES,
+  defaultLanguage: process.env.DEFAULT_LANGUAGE
 });
 
 // init express Router
@@ -143,11 +145,15 @@ router.use(['/api','/api/characters','/api/characters/:baseID','/api/ships','/ap
 
   // set language
   if (!req.options.statIDs) { // 'statIDs' flag will leave stats without a language
-    let file = "eng_us.json";
+    // The language a request falls back to when it names none, or names one this deployment did not
+    // fetch. It is eng_us unless an operator says otherwise, and it is always fetched, so this is
+    // always a file that exists.
+    const defaultLanguage = dataBuilder.getDefaultLanguage();
+    let file = `${defaultLanguage}.json`;
     if (req.options.enums) {
       file = "statEnum.json";
     } else {
-      let lang = (req.query.language || "eng_us").toLowerCase();
+      let lang = (req.query.language || defaultLanguage).toLowerCase();
       const languages = dataBuilder.getLanguages();
       // don't allow arbitrary file access - must match a valid language
       if (languages.includes(lang)) {

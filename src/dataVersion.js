@@ -19,6 +19,10 @@
 //   - **A version the source could not report is not a reason to refetch.** Comparing a recorded
 //     version against nothing must leave the data alone, or a source having a bad minute turns
 //     into a full update on every poll.
+//   - **A widened language set is out-of-date data at an unchanged version.** Localization is the
+//     one kind of data whose contents depend on configuration as well as on upstream, so the record
+//     carries the set that was configured when it was written. Without that, an operator who adds a
+//     language would be told the version is unchanged and never receive it.
 //   - **Deciding that data is already current is itself a finding about that data.** It says the
 //     configured source would have served exactly what is on disk, which is the only thing that can
 //     retire the `bundled` stamp on a deployment whose bundle happens to be current -- no update
@@ -36,9 +40,20 @@ const KINDS = {
 // Which field of the record holds what, per kind. The version field names are the ones the record
 // has always used -- `game` and `language` -- so a file written by any previous release stays
 // readable, and any tool reading it keeps working.
+//
+// Localization carries one field more than game data: which languages were *configured* when it was
+// fetched, as opposed to `languages`, which is what that fetch actually produced. Only the former
+// can answer "has the operator asked for something new since", and it is deliberately absent when
+// every language was wanted, so that a deployment which configures no subset writes exactly the
+// record it has always written.
 const FIELDS = {
   [KINDS.GAME_DATA]: { version: 'game', source: 'gameSource', label: 'Game data' },
-  [KINDS.LOCALIZATION]: { version: 'language', source: 'languageSource', label: 'Localization' }
+  [KINDS.LOCALIZATION]: {
+    version: 'language',
+    source: 'languageSource',
+    configured: 'languagesConfigured',
+    label: 'Localization'
+  }
 };
 
 const CONTENT_VERSION_PREFIX = 'content:';
@@ -74,6 +89,46 @@ const contentVersion = (...parts) => {
 
 const isContentVersion = (version) => typeof version === 'string' && version.startsWith(CONTENT_VERSION_PREFIX);
 
+// How the configured set of languages has widened since the data on disk was fetched, phrased for
+// the log, or undefined if it has not widened.
+//
+// `requested` is the set configured now: an array, or **null** for "every language the source
+// offers". Leaving it off entirely is a third thing -- a caller not asking this question at all --
+// and answers "not widened", so that forgetting to pass it costs a missed widening rather than a
+// full localization update on every poll.
+//
+// Widening is the only configuration change that is a reason to fetch. Narrowing is not: the files
+// are already there, and they simply stop being offered. Nor is a record that never said what was
+// configured, which covers both a record written by an earlier release and one written by a
+// deployment that wanted everything -- neither can have been widened away from, and reading either
+// as a change would fire a full localization update on first boot after an upgrade.
+const widenedLanguages = (record = {}, requested) => {
+  if (requested === undefined) return undefined;
+
+  const recorded = record[FIELDS[KINDS.LOCALIZATION].configured];
+
+  if (!Array.isArray(recorded)) return undefined;
+
+  if (!requested) return `every language the source offers is now configured, not just ${recorded.join(', ')}`;
+
+  const added = requested.filter(language => !recorded.includes(language));
+
+  return added.length > 0 ? `${added.join(', ')} added to the configured languages` : undefined;
+};
+
+// Records the set of languages an update was configured to fetch, so the next check can tell a
+// widened configuration from an unchanged one. Removed rather than emptied when everything is
+// wanted, because absent already means exactly that and a deployment that configures nothing should
+// not start writing a field it does not need.
+const markLanguages = (record, requested) => {
+  const field = FIELDS[KINDS.LOCALIZATION].configured;
+
+  if (requested) record[field] = [...requested];
+  else delete record[field];
+
+  return record;
+};
+
 // Decides whether one kind of data needs fetching, and says why either way. The reason is not
 // decoration: an operator watching the log needs to see a localization pass being skipped rather
 // than silently repeated, and "skipped because it is already at this version" is the only way to
@@ -82,7 +137,7 @@ const isContentVersion = (version) => typeof version === 'string' && version.sta
 // Returns `{ update, reason }`, and on the two outcomes that compared a recorded version against an
 // equal one from the source, `confirms` -- the name of the source that has just vouched for what is
 // on disk. See `markConfirmed`.
-const needsUpdate = (record = {}, kind, { version, source, force = false } = {}) => {
+const needsUpdate = (record = {}, kind, { version, source, languages, force = false } = {}) => {
   const field = FIELDS[kind];
 
   if (!field) throw new Error(`Unknown kind of data '${kind}'`);
@@ -105,6 +160,15 @@ const needsUpdate = (record = {}, kind, { version, source, force = false } = {})
 
   if (!isSameVersion(recordedVersion, version)) {
     return { update: true, reason: `${field.label} ${recordedVersion} -> ${version}` };
+  }
+
+  // The version is unchanged, but for localization that is not the whole question: an operator who
+  // adds a language has asked for data that has never been fetched, and upstream has no reason to
+  // publish a new version to say so. Only the kind whose FIELDS entry names a configured set can
+  // widen, which today is localization alone.
+  const widened = field.configured && widenedLanguages(record, languages);
+  if (widened) {
+    return { update: true, reason: `${field.label} is at ${recordedVersion}, but ${widened}` };
   }
 
   // A source change on its own is deliberately not an update trigger. Game data versions from
@@ -163,4 +227,16 @@ const markUpdated = (record, kind, { version, source }) => {
   return record;
 };
 
-module.exports = { KINDS, FIELDS, BUNDLED_SOURCE, needsUpdate, markUpdated, markConfirmed, contentVersion, isContentVersion, isSameVersion };
+module.exports = {
+  KINDS,
+  FIELDS,
+  BUNDLED_SOURCE,
+  needsUpdate,
+  markUpdated,
+  markConfirmed,
+  markLanguages,
+  widenedLanguages,
+  contentVersion,
+  isContentVersion,
+  isSameVersion
+};
