@@ -12,3 +12,5 @@ __mocks__/
 *.md
 *.test.js
 *.sh
+scripts/
+test/
