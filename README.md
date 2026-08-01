@@ -472,7 +472,8 @@ option.
 Measured on the published `node:24-alpine` image, cold starting from the bundled game data and
 running a full update (game data plus all 14 localization bundles) against a live swgoh-comlink,
 in a container with a hard memory limit and no swap. Every figure in this table was produced by
-`scripts/memory-test.sh`; the next section gives the command that produces each row.
+`scripts/memory-test.sh`; the next section gives the command that produces each row, and
+[docs/research](docs/research) records how each source was measured and on what.
 
 | Setting | Peak memory | Result in a 512MB container |
 | --- | --- | --- |
